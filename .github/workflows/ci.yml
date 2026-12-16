@@ -1,0 +1,50 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+# A newer push to a pull request cancels its older run; a run on master is
+# never cancelled.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Lint workflows
+        uses: docker://rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+        with:
+          args: -color
+
+  # Scans the commits this change adds for secrets.
+  gitleaks:
+    name: gitleaks
+    permissions:
+      contents: read
+    uses: abrosimov/.github/.github/workflows/gitleaks.yml@5a187a823d67e919f8d8b0d4c14edd86892cb9eb # master
+
+  # The check the baseline ruleset requires once the repository has the
+  # topic ci-gated. Every other job belongs in needs; a job skipped on
+  # purpose does not fail it.
+  required:
+    name: required
+    if: always()
+    needs: [actionlint, gitleaks]
+    runs-on: ubuntu-26.04
+    steps:
+      - name: All jobs passed
+        run: test "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = false
