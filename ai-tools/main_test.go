@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/encoding/protojson"
 
-	aitoolsv1 "github.com/abrosimov/devbox-setup/tools/ai-tools/gen/aitools/v1"
+	aitoolsv1 "github.com/abrosimov/mechane/ai-tools/gen/aitools/v1"
 )
 
 const (

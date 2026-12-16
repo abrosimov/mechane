@@ -12,7 +12,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
-	aitoolsv1 "github.com/abrosimov/devbox-setup/tools/ai-tools/gen/aitools/v1"
+	aitoolsv1 "github.com/abrosimov/mechane/ai-tools/gen/aitools/v1"
 )
 
 const indexRel = "ai/tools/index.json"

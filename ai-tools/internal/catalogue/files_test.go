@@ -8,7 +8,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
-	"github.com/abrosimov/devbox-setup/tools/ai-tools/internal/catalogue"
+	"github.com/abrosimov/mechane/ai-tools/internal/catalogue"
 )
 
 type FilesTestSuite struct {

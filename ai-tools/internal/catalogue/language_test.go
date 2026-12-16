@@ -7,7 +7,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
-	aitoolsv1 "github.com/abrosimov/devbox-setup/tools/ai-tools/gen/aitools/v1"
+	aitoolsv1 "github.com/abrosimov/mechane/ai-tools/gen/aitools/v1"
 )
 
 type LanguageTestSuite struct {
