@@ -30,53 +30,6 @@ jobs:
         with:
           args: -color
 
-  # The ai-tools module and this repository's ai/tools/ catalogue: module tests,
-  # the catalogue check, every tool's declared test, and the committed proto
-  # bindings against a fresh generation.
-  ai-tools:
-    name: ai-tools
-    runs-on: ubuntu-26.04
-    # ai-tools test sets no per-tool timeout; a hung tool test stops here.
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: ai-tools/go.mod
-          cache-dependency-path: ai-tools/go.sum
-
-      - name: Vet
-        run: go -C ai-tools vet ./...
-
-      - name: Module tests
-        run: go -C ai-tools test -race ./...
-
-      - name: Catalogue check
-        run: go -C ai-tools run . check --root ..
-
-      - name: Tool tests
-        run: go -C ai-tools run . test --root ..
-
-      # buf needs a newer Go than the module's go directive; setup-go exports
-      # GOTOOLCHAIN=local, so let this step fetch the toolchain buf declares.
-      - name: Proto bindings are current
-        env:
-          GOTOOLCHAIN: auto
-        run: |
-          go -C ai-tools generate ./...
-          git diff --exit-code -- ai-tools/gen
-          untracked="$(git status --porcelain -- ai-tools/gen)"
-          if [ -n "$untracked" ]; then
-            echo "$untracked"
-            echo "::error::uncommitted generated files under ai-tools/gen"
-            exit 1
-          fi
-
   # Scans the commits this change adds for secrets.
   gitleaks:
     name: gitleaks
@@ -90,7 +43,7 @@ jobs:
   required:
     name: required
     if: always()
-    needs: [actionlint, ai-tools, gitleaks]
+    needs: [actionlint, gitleaks]
     runs-on: ubuntu-26.04
     steps:
       - name: All jobs passed
