@@ -10,10 +10,11 @@ public enum KeyLayoutError: Error, CustomStringConvertible {
 
     public var description: String {
         switch self {
-        case let .inputSourceNotFound(id): "no installed input source \(id)"
-        case let .noKeyLayoutData(id): "input source \(id) has no Unicode key layout data"
-        case let .translateFailed(id, key, status): "UCKeyTranslate failed for \(id), key \(key): OSStatus \(status)"
-        case let .systemCall(call, status): "\(call) failed: OSStatus \(status)"
+        case .inputSourceNotFound(let id): "no installed input source \(id)"
+        case .noKeyLayoutData(let id): "input source \(id) has no Unicode key layout data"
+        case .translateFailed(let id, let key, let status):
+            "UCKeyTranslate failed for \(id), key \(key): OSStatus \(status)"
+        case .systemCall(let call, let status): "\(call) failed: OSStatus \(status)"
         }
     }
 }
@@ -27,7 +28,7 @@ public enum LayoutReader {
     /// actually see.
     public static let ansiKeyboardType: UInt32 = 40
     /// Every virtual key code a Mac keyboard sends.
-    public static let keyCodes: ClosedRange<UInt16> = 0 ... 127
+    public static let keyCodes: ClosedRange<UInt16> = 0...127
 
     public static func table(for inputSourceID: String) throws -> KeyTable {
         let source = try InputSources.find(inputSourceID)

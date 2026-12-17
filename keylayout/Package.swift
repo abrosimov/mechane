@@ -18,7 +18,7 @@ let package = Package(
     name: "keylayout",
     platforms: [.macOS(.v14)],
     products: [
-        .executable(name: "mechane-keylayout", targets: ["mechane-keylayout"]),
+        .executable(name: "mechane-keylayout", targets: ["mechane-keylayout"])
     ],
     targets: [
         // Pure model, patching and XML output: no system calls, tested anywhere.

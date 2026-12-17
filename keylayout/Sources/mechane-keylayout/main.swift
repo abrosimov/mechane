@@ -5,22 +5,22 @@ import KeyLayoutSystem
 let version = "0.1.0"
 
 let usage = """
-usage: mechane-keylayout <command> [options]
+    usage: mechane-keylayout <command> [options]
 
-Programmer's keyboard layouts EN-Prog and RU-Prog: copies of ABC and
-Russian - PC where Option (+ Shift) + any symbol key types the US symbol.
+    Programmer's keyboard layouts EN-Prog and RU-Prog: copies of ABC and
+    Russian - PC where Option (+ Shift) + any symbol key types the US symbol.
 
-commands:
-  generate --output <dir>      write Prog.bundle into <dir>, generated from
-                               the system layouts installed on this Mac
-  enable --bundle <path> [--disable <input source id>]...
-                               register the bundle, enable EN-Prog and RU-Prog,
-                               then disable the listed input sources; prints
-                               "changed" when anything changed
-  verify                       check that the installed EN-Prog and RU-Prog
-                               type what they should; exit 1 if not
-  version                      print the version
-"""
+    commands:
+      generate --output <dir>      write Prog.bundle into <dir>, generated from
+                                   the system layouts installed on this Mac
+      enable --bundle <path> [--disable <input source id>]...
+                                   register the bundle, enable EN-Prog and RU-Prog,
+                                   then disable the listed input sources; prints
+                                   "changed" when anything changed
+      verify                       check that the installed EN-Prog and RU-Prog
+                                   type what they should; exit 1 if not
+      version                      print the version
+    """
 
 struct UsageError: Error, CustomStringConvertible {
     let description: String

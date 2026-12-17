@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+
 @testable import KeyLayoutCore
 
 struct KeyLayoutXMLTests {
@@ -32,7 +33,8 @@ struct KeyLayoutXMLTests {
         let text = KeyLayoutXML.document(spec: Self.spec, table: table)
         // Foundation's parser reads XML 1.0 only, and the DTD is not needed to
         // check structure.
-        let parsable = text
+        let parsable =
+            text
             .replacingOccurrences(of: #"<?xml version="1.1""#, with: #"<?xml version="1.0""#)
             .replacingOccurrences(of: "&#x000D;", with: "CR")
             .components(separatedBy: "\n").filter { !$0.hasPrefix("<!DOCTYPE") }.joined(separator: "\n")
