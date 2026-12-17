@@ -37,13 +37,30 @@ jobs:
       contents: read
     uses: abrosimov/.github/.github/workflows/gitleaks.yml@5a187a823d67e919f8d8b0d4c14edd86892cb9eb # master
 
+  # The system tests read ABC and Russian - PC through Text Input Sources,
+  # which every macOS installs.
+  keylayout:
+    name: keylayout
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Test
+        run: swift test --package-path keylayout
+
+      - name: Build the release binary
+        run: swift build --package-path keylayout -c release --arch arm64 --arch x86_64
+
   # The check the baseline ruleset requires once the repository has the
   # topic ci-gated. Every other job belongs in needs; a job skipped on
   # purpose does not fail it.
   required:
     name: required
     if: always()
-    needs: [actionlint, gitleaks]
+    needs: [actionlint, gitleaks, keylayout]
     runs-on: ubuntu-26.04
     steps:
       - name: All jobs passed
