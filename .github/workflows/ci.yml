@@ -72,8 +72,10 @@ jobs:
       - name: Test
         run: swift test --package-path keylayout --sanitize=address
 
+      # Swift Build, because XCBuild traps on a universal build of a package
+      # with a plugin dependency.
       - name: Build the release binary
-        run: swift build --package-path keylayout -c release --arch arm64 --arch x86_64
+        run: swift build --package-path keylayout -c release --build-system swiftbuild --arch arm64 --arch x86_64
 
   # The check the baseline ruleset requires once the repository has the
   # topic ci-gated. Every other job belongs in needs; a job skipped on

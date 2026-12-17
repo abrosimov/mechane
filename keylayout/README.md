@@ -66,7 +66,7 @@ same version for swiftly.
 swift format lint --strict --recursive keylayout/Package.swift keylayout/Sources keylayout/Tests
 swift package --package-path keylayout plugin --allow-writing-to-package-directory swiftlint --strict
 swift test --package-path keylayout --sanitize=address
-swift build --package-path keylayout -c release --arch arm64 --arch x86_64
+swift build --package-path keylayout -c release --build-system swiftbuild --arch arm64 --arch x86_64
 ```
 
 `swift format format --in-place --recursive` with the same paths fixes the
@@ -78,7 +78,9 @@ runs every rule except those listed in `.swiftlint.yml`. Nothing may stop the
 process on purpose: force unwraps, `try!`, `as!`, `fatalError`, `precondition`
 and `assert` are rejected, and failures are reported as errors.
 
-The universal binary is `keylayout/.build/apple/Products/Release/mechane-keylayout`.
+The universal binary is `keylayout/.build/out/Products/Release/mechane-keylayout`.
+The build uses Swift Build because XCBuild, the default for a universal
+build, traps on a package with a plugin dependency.
 `KeyLayoutCore` holds the model, the symbol patch and the XML output and makes
 no system calls; `KeyLayoutSystem` reads layouts and manages input sources,
 on the main thread as Text Input Sources requires. Raw pointers to the Carbon

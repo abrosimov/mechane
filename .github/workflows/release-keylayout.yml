@@ -47,7 +47,7 @@ jobs:
         run: swift test --package-path keylayout
 
       - name: Build
-        run: swift build --package-path keylayout -c release --arch arm64 --arch x86_64
+        run: swift build --package-path keylayout -c release --build-system swiftbuild --arch arm64 --arch x86_64
 
       - name: Archive
         id: archive
@@ -56,7 +56,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           name="mechane-keylayout-$VERSION-darwin-universal.tar.gz"
-          tar -czf "$name" -C keylayout/.build/apple/Products/Release mechane-keylayout
+          tar -czf "$name" -C keylayout/.build/out/Products/Release mechane-keylayout
           {
             echo "name=$name"
             echo "sha256=$(shasum -a 256 "$name" | cut -d' ' -f1)"
