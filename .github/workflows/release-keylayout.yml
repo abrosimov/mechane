@@ -1,0 +1,103 @@
+name: release-keylayout
+
+# A tag keylayout/vX.Y.Z publishes the universal mechane-keylayout binary as a
+# GitHub release and opens a pull request in abrosimov/homebrew-tap that
+# points Formula/mechane-keylayout.rb at it.
+on:
+  push:
+    tags: ["keylayout/v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: release
+    runs-on: macos-26
+    permissions:
+      contents: write # gh release create
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha256: ${{ steps.archive.outputs.sha256 }}
+      url: ${{ steps.archive.outputs.url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Version from the tag
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#keylayout/v}"
+          grep -qx "let version = \"$version\"" keylayout/Sources/mechane-keylayout/main.swift \
+            || { echo "::error::main.swift does not declare version $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: swift test --package-path keylayout
+
+      - name: Build
+        run: swift build --package-path keylayout -c release --arch arm64 --arch x86_64
+
+      - name: Archive
+        id: archive
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          name="mechane-keylayout-$VERSION-darwin-universal.tar.gz"
+          tar -czf "$name" -C keylayout/.build/apple/Products/Release mechane-keylayout
+          {
+            echo "name=$name"
+            echo "sha256=$(shasum -a 256 "$name" | cut -d' ' -f1)"
+            echo "url=https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$name"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          ARCHIVE: ${{ steps.archive.outputs.name }}
+        run: gh release create "$TAG" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes --verify-tag
+
+  # Needs the secret HOMEBREW_TAP_TOKEN: a token that may push branches and
+  # open pull requests in abrosimov/homebrew-tap. Without it the job says so
+  # and the formula is bumped by hand.
+  formula:
+    name: formula
+    needs: release
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Open the formula pull request
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ needs.release.outputs.version }}
+          SHA256: ${{ needs.release.outputs.sha256 }}
+          URL: ${{ needs.release.outputs.url }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is not set; bump Formula/mechane-keylayout.rb in abrosimov/homebrew-tap by hand"
+            exit 0
+          fi
+          gh repo clone abrosimov/homebrew-tap tap -- --depth 1
+          cd tap
+          branch="mechane-keylayout_$VERSION"
+          git switch -c "$branch"
+          sed -i -E \
+            -e "s|^  url \".*\"|  url \"$URL\"|" \
+            -e "s|^  sha256 \".*\"|  sha256 \"$SHA256\"|" \
+            -e "s|^  version \".*\"|  version \"$VERSION\"|" \
+            Formula/mechane-keylayout.rb
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -am "mechane-keylayout $VERSION"
+          gh auth setup-git
+          git push origin "$branch"
+          gh pr create --title "mechane-keylayout $VERSION" \
+            --body "Points the formula at the $VERSION release of abrosimov/mechane."

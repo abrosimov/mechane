@@ -17,6 +17,10 @@ AGENTS.override.md
 .env
 .gemini/.env
 
+# SwiftPM build output and Xcode package state
+.build/
+.swiftpm/
+
 # OS and IDE
 .DS_Store
 .idea/
