@@ -18,20 +18,16 @@ public enum InputSources {
     }
 
     public static func lookup(_ id: String) -> TISInputSource? {
-        let filter = [kTISPropertyInputSourceID as String: id] as CFDictionary
-        guard let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource] else {
-            return nil
-        }
-        return list.first
+        CarbonBridge.inputSources(withID: id).first
     }
 
     public static func status(_ id: String) throws -> Status {
         let source = try find(id)
         return Status(
             id: id,
-            enabled: bool(source, kTISPropertyInputSourceIsEnabled),
-            asciiCapable: bool(source, kTISPropertyInputSourceIsASCIICapable),
-            languages: strings(source, kTISPropertyInputSourceLanguages)
+            enabled: CarbonBridge.bool(source, kTISPropertyInputSourceIsEnabled),
+            asciiCapable: CarbonBridge.bool(source, kTISPropertyInputSourceIsASCIICapable),
+            languages: CarbonBridge.strings(source, kTISPropertyInputSourceLanguages)
         )
     }
 
@@ -45,7 +41,7 @@ public enum InputSources {
     @discardableResult
     public static func enable(_ id: String) throws -> Bool {
         let source = try find(id)
-        guard !bool(source, kTISPropertyInputSourceIsEnabled) else { return false }
+        guard !CarbonBridge.bool(source, kTISPropertyInputSourceIsEnabled) else { return false }
         let status = TISEnableInputSource(source)
         guard status == noErr else { throw KeyLayoutError.systemCall("TISEnableInputSource(\(id))", status) }
         return true
@@ -55,19 +51,11 @@ public enum InputSources {
     /// installed counts as disabled.
     @discardableResult
     public static func disable(_ id: String) throws -> Bool {
-        guard let source = lookup(id), bool(source, kTISPropertyInputSourceIsEnabled) else { return false }
+        guard let source = lookup(id), CarbonBridge.bool(source, kTISPropertyInputSourceIsEnabled) else {
+            return false
+        }
         let status = TISDisableInputSource(source)
         guard status == noErr else { throw KeyLayoutError.systemCall("TISDisableInputSource(\(id))", status) }
         return true
-    }
-
-    static func bool(_ source: TISInputSource, _ key: CFString) -> Bool {
-        guard let raw = TISGetInputSourceProperty(source, key) else { return false }
-        return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(raw).takeUnretainedValue())
-    }
-
-    static func strings(_ source: TISInputSource, _ key: CFString) -> [String] {
-        guard let raw = TISGetInputSourceProperty(source, key) else { return [] }
-        return Unmanaged<CFArray>.fromOpaque(raw).takeUnretainedValue() as? [String] ?? []
     }
 }

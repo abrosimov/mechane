@@ -41,7 +41,7 @@ struct KeyLayoutXMLTests {
         let maps = try document.nodes(forXPath: "/keyboard/keyMapSet/keyMap")
         #expect(selects.count == ModifierState.allCases.count)
         #expect(maps.count == ModifierState.allCases.count)
-        let option = ModifierState.allCases.firstIndex(of: .option)!
+        let option = try #require(ModifierState.allCases.firstIndex(of: .option))
         let optionKey = try document.nodes(forXPath: "/keyboard/keyMapSet/keyMap[@index='\(option)']/key[@code='33']")
         #expect((optionKey.first as? XMLElement)?.attribute(forName: "output")?.stringValue == "[")
         #expect(text.contains(#"<key code="36" output="&#x000D;"/>"#))
