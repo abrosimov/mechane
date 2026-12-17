@@ -20,6 +20,10 @@ let package = Package(
     products: [
         .executable(name: "mechane-keylayout", targets: ["mechane-keylayout"])
     ],
+    dependencies: [
+        // Only for `swift package plugin swiftlint`; no target links it.
+        .package(url: "https://github.com/SimplyDanny/SwiftLintPlugins", exact: "0.65.1")
+    ],
     targets: [
         // Pure model, patching and XML output: no system calls, tested anywhere.
         .target(name: "KeyLayoutCore", swiftSettings: strict),

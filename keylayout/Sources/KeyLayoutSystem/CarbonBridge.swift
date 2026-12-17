@@ -1,11 +1,6 @@
 import Carbon
 import Foundation
 
-/// An OSStatus other than `noErr` from a Carbon call.
-struct CarbonStatus: Error {
-    let status: OSStatus
-}
-
 /// The only code in the package that handles raw pointers. Text Input Sources
 /// and UCKeyTranslate are C APIs with no pointer-free alternative: properties
 /// come back as untyped pointers and the key layout is read through one. Every

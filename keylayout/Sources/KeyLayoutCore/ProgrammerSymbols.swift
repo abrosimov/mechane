@@ -10,7 +10,7 @@ public enum ProgrammerSymbols {
     }
 
     /// Virtual key codes of the ANSI layout (Carbon kVK_ANSI_*).
-    public static let us: [UInt16: Pair] = [
+    public static let usANSI: [UInt16: Pair] = [
         50: Pair(plain: "`", shifted: "~"),
         18: Pair(plain: "1", shifted: "!"),
         19: Pair(plain: "2", shifted: "@"),
@@ -39,7 +39,7 @@ public enum ProgrammerSymbols {
     public static func apply(to table: KeyTable) -> KeyTable {
         var patched = table
         for state in ModifierState.allCases where state.hasOption {
-            for (key, pair) in us {
+            for (key, pair) in usANSI {
                 patched[state, key] = state.hasShift ? pair.shifted : pair.plain
             }
         }

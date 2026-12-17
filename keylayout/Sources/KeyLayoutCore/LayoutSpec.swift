@@ -27,17 +27,17 @@ public struct LayoutSpec: Equatable, Sendable {
 
     /// English and Russian with Option (+ Shift) + any symbol key typing the
     /// US symbol.
-    public static let programmer: [LayoutSpec] = [
-        LayoutSpec(
+    public static let programmer: [Self] = [
+        Self(
             name: "EN-Prog",
-            keyboardID: -2401,
+            keyboardID: -2_401,
             sourceID: "com.apple.keylayout.ABC",
             inputSourceID: "tech.abrosimov.keylayout.enprog",
             language: "en"
         ),
-        LayoutSpec(
+        Self(
             name: "RU-Prog",
-            keyboardID: -19601,
+            keyboardID: -19_601,
             sourceID: "com.apple.keylayout.RussianWin",
             inputSourceID: "tech.abrosimov.keylayout.ruprog",
             language: "ru"

@@ -5,7 +5,7 @@ import Testing
 
 struct KeyLayoutXMLTests {
     static let spec = LayoutSpec(
-        name: "Test", keyboardID: -2401, sourceID: "com.apple.keylayout.ABC",
+        name: "Test", keyboardID: -2_401, sourceID: "com.apple.keylayout.ABC",
         inputSourceID: "tech.abrosimov.keylayout.test", language: "en"
     )
 

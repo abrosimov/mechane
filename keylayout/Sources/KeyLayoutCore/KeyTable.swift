@@ -18,7 +18,7 @@ public struct KeyTable: Equatable, Sendable {
     }
 
     /// Every (state, key) where the two tables differ, with both outputs.
-    public func differences(from other: KeyTable) -> [Difference] {
+    public func differences(from other: Self) -> [Difference] {
         var result: [Difference] = []
         let keys = Set(keyCodes).union(other.keyCodes).sorted()
         for state in ModifierState.allCases {
