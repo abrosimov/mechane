@@ -65,13 +65,7 @@ func run(_ arguments: [String]) throws -> Int32 {
 @MainActor
 func generate(_ opts: [String: [String]]) throws -> Int32 {
     let output = URL(fileURLWithPath: try single(opts, "output"), isDirectory: true)
-    let layouts = try LayoutSpec.programmer.map { spec in
-        (spec: spec, table: try Verifier.expected(for: spec))
-    }
-    let bundle = LayoutBundle(
-        identifier: LayoutSpec.bundleIdentifier, name: LayoutSpec.bundleName, version: version, layouts: layouts
-    )
-    print(try bundle.write(into: output).path)
+    print(try Generator.programmerBundle(version: version).write(into: output).path)
     return 0
 }
 
