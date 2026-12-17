@@ -1,10 +1,11 @@
 import Foundation
 import Testing
+
 @testable import KeyLayoutCore
 
 struct KeyLayoutXMLTests {
     static let spec = LayoutSpec(
-        name: "Test", keyboardID: -2401, sourceID: "com.apple.keylayout.ABC",
+        name: "Test", keyboardID: -2_401, sourceID: "com.apple.keylayout.ABC",
         inputSourceID: "tech.abrosimov.keylayout.test", language: "en"
     )
 
@@ -32,7 +33,8 @@ struct KeyLayoutXMLTests {
         let text = KeyLayoutXML.document(spec: Self.spec, table: table)
         // Foundation's parser reads XML 1.0 only, and the DTD is not needed to
         // check structure.
-        let parsable = text
+        let parsable =
+            text
             .replacingOccurrences(of: #"<?xml version="1.1""#, with: #"<?xml version="1.0""#)
             .replacingOccurrences(of: "&#x000D;", with: "CR")
             .components(separatedBy: "\n").filter { !$0.hasPrefix("<!DOCTYPE") }.joined(separator: "\n")
@@ -41,7 +43,7 @@ struct KeyLayoutXMLTests {
         let maps = try document.nodes(forXPath: "/keyboard/keyMapSet/keyMap")
         #expect(selects.count == ModifierState.allCases.count)
         #expect(maps.count == ModifierState.allCases.count)
-        let option = ModifierState.allCases.firstIndex(of: .option)!
+        let option = try #require(ModifierState.allCases.firstIndex(of: .option))
         let optionKey = try document.nodes(forXPath: "/keyboard/keyMapSet/keyMap[@index='\(option)']/key[@code='33']")
         #expect((optionKey.first as? XMLElement)?.attribute(forName: "output")?.stringValue == "[")
         #expect(text.contains(#"<key code="36" output="&#x000D;"/>"#))

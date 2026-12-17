@@ -58,17 +58,34 @@ None of them needs administrator rights.
 
 ## Build and test
 
-Needs Swift 6 (Xcode or the Command Line Tools) on macOS 14 or later.
+Needs Swift 6.2 or later (Xcode or the Command Line Tools) on macOS 14 or
+later. CI uses Xcode 26.6, which ships Swift 6.3.3; `.swift-version` names the
+same version for swiftly.
 
 ```
-swift test --package-path keylayout
-swift build --package-path keylayout -c release --arch arm64 --arch x86_64
+swift format lint --strict --recursive keylayout/Package.swift keylayout/Sources keylayout/Tests
+swift package --package-path keylayout plugin --allow-writing-to-package-directory swiftlint --strict
+swift test --package-path keylayout --sanitize=address
+swift build --package-path keylayout -c release --build-system swiftbuild --arch arm64 --arch x86_64
 ```
 
-The universal binary is `keylayout/.build/apple/Products/Release/mechane-keylayout`.
+`swift format format --in-place --recursive` with the same paths fixes the
+formatting. The SwiftLint plugin asks for write access only because its
+`--fix` option needs it.
+
+Every target compiles in Swift 6 mode with warnings as errors, and SwiftLint
+runs every rule except those listed in `.swiftlint.yml`. Nothing may stop the
+process on purpose: force unwraps, `try!`, `as!`, `fatalError`, `precondition`
+and `assert` are rejected, and failures are reported as errors.
+
+The universal binary is `keylayout/.build/out/Products/Release/mechane-keylayout`.
+The build uses Swift Build because XCBuild, the default for a universal
+build, traps on a package with a plugin dependency.
 `KeyLayoutCore` holds the model, the symbol patch and the XML output and makes
 no system calls; `KeyLayoutSystem` reads layouts and manages input sources,
-on the main thread as Text Input Sources requires.
+on the main thread as Text Input Sources requires. Raw pointers to the Carbon
+C APIs stay in `CarbonBridge.swift`, the only file with `unsafe` expressions;
+strict memory safety rejects them anywhere else.
 
 ## Install
 

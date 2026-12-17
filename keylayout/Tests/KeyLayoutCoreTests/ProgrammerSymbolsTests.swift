@@ -1,4 +1,5 @@
 import Testing
+
 @testable import KeyLayoutCore
 
 struct ProgrammerSymbolsTests {
@@ -49,7 +50,7 @@ struct ProgrammerSymbolsTests {
 
     @Test func coversEveryCharacterTheKeyboardSends() {
         let sent = Set("~@!#$%^&*()_+-={}[]|\\:;\"'<>,.?/`".map(String.init))
-        let typed = Set(ProgrammerSymbols.us.values.flatMap { [$0.plain, $0.shifted] })
+        let typed = Set(ProgrammerSymbols.usANSI.values.flatMap { [$0.plain, $0.shifted] })
         #expect(sent.isSubset(of: typed))
     }
 }
