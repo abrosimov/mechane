@@ -93,6 +93,21 @@ strict memory safety rejects them anywhere else.
 brew install abrosimov/tap/mechane-keylayout
 ```
 
+### Installing the layouts by hand
+
+Without a provisioning tool, on each Mac:
+
+```
+mechane-keylayout generate --output ~/Library/Keyboard\ Layouts
+mechane-keylayout enable --bundle ~/Library/Keyboard\ Layouts/Prog.bundle \
+  --disable com.apple.keylayout.ABC --disable com.apple.keylayout.RussianWin
+mechane-keylayout verify
+```
+
+If `enable` reports `no installed input source`, log out and back in and run
+it again. To undo: enable ABC and Russian – PC in System Settings › Keyboard ›
+Input Sources, then delete `~/Library/Keyboard Layouts/Prog.bundle`.
+
 ## Release
 
 1. Set `let version` in `Sources/mechane-keylayout/main.swift` and merge.
