@@ -1,8 +1,18 @@
 name: release-keylayout
 
-# A tag keylayout/vX.Y.Z publishes the universal mechane-keylayout binary as a
-# GitHub release and opens a pull request in abrosimov/homebrew-tap that
+# A tag keylayout/vX.Y.Z publishes the universal mechane-keylayout binary,
+# signed with a Developer ID, notarised by Apple and attested by GitHub, as a
+# GitHub release, and opens a pull request in abrosimov/homebrew-tap that
 # points Formula/mechane-keylayout.rb at it.
+#
+# Signing and notarisation need these repository secrets; a release without
+# them fails rather than ship an unsigned binary:
+#   MACOS_CERTIFICATE_P12       the Developer ID Application certificate and
+#                               its private key, exported as .p12, base64
+#   MACOS_CERTIFICATE_PASSWORD  the password of that .p12
+#   NOTARY_KEY_P8               an App Store Connect API key (.p8 contents)
+#   NOTARY_KEY_ID               that key's ID
+#   NOTARY_ISSUER_ID            the issuer ID shown with App Store Connect keys
 on:
   push:
     tags: ["keylayout/v*"]
@@ -18,11 +28,20 @@ jobs:
   release:
     name: release
     runs-on: macos-26
+    # Notarisation usually answers within minutes; its own wait is capped at 30.
+    timeout-minutes: 60
     env:
       # The same Xcode as the keylayout job in ci.yml.
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      BINARY: keylayout/.build/out/Products/Release/mechane-keylayout
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: write # gh release create
+      id-token: write # the Sigstore certificate for the attestation
+      attestations: write
+      artifact-metadata: write
     outputs:
       version: ${{ steps.version.outputs.version }}
       sha256: ${{ steps.archive.outputs.sha256 }}
@@ -49,6 +68,74 @@ jobs:
       - name: Build
         run: swift build --package-path keylayout -c release --build-system swiftbuild --arch arm64 --arch x86_64
 
+      # A throwaway keychain holds the certificate for this job only; the
+      # cleanup step deletes it whatever happens.
+      - name: Sign
+        env:
+          CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$CERTIFICATE_P12" ] || [ -z "$CERTIFICATE_PASSWORD" ]; then
+            echo "::error::MACOS_CERTIFICATE_P12 and MACOS_CERTIFICATE_PASSWORD must be set to sign the release"
+            exit 1
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+          identity="$(security find-identity -v -p codesigning "$keychain" \
+            | awk '/"Developer ID Application: / { print $2; exit }')"
+          if [ -z "$identity" ]; then
+            echo "::error::the certificate holds no valid Developer ID Application identity"
+            exit 1
+          fi
+          codesign --force --options runtime --timestamp \
+            --identifier tech.abrosimov.mechane-keylayout \
+            --keychain "$keychain" --sign "$identity" "$BINARY"
+          codesign --verify --strict --verbose=2 "$BINARY"
+
+      # A bare executable cannot carry a stapled ticket, so Gatekeeper looks
+      # the notarisation up online the first time the binary runs.
+      - name: Notarise
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          if [ -z "$NOTARY_KEY_P8" ] || [ -z "$NOTARY_KEY_ID" ] || [ -z "$NOTARY_ISSUER_ID" ]; then
+            echo "::error::NOTARY_KEY_P8, NOTARY_KEY_ID and NOTARY_ISSUER_ID must be set to notarise the release"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/notary.p8"
+          printf '%s\n' "$NOTARY_KEY_P8" > "$key"
+          ditto -c -k --keepParent "$BINARY" "$RUNNER_TEMP/notarise.zip"
+          result="$(xcrun notarytool submit "$RUNNER_TEMP/notarise.zip" \
+            --key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" \
+            --wait --timeout 30m --output-format json)" || true
+          status="$(jq -r '.status // empty' <<< "$result" 2> /dev/null || true)"
+          id="$(jq -r '.id // empty' <<< "$result" 2> /dev/null || true)"
+          if [ "$status" != "Accepted" ]; then
+            echo "::error::notarisation ended with status '${status:-none}': $result"
+            if [ -n "$id" ]; then
+              xcrun notarytool log "$id" --key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" || true
+            fi
+            rm -f "$key"
+            exit 1
+          fi
+          rm -f "$key"
+          echo "notarised as submission $id"
+
+      - name: Remove the signing keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2> /dev/null || true
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+
       - name: Archive
         id: archive
         env:
@@ -56,12 +143,21 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           name="mechane-keylayout-$VERSION-darwin-universal.tar.gz"
-          tar -czf "$name" -C keylayout/.build/out/Products/Release mechane-keylayout
+          tar -czf "$name" -C "$(dirname "$BINARY")" "$(basename "$BINARY")"
           {
             echo "name=$name"
             echo "sha256=$(shasum -a 256 "$name" | cut -d' ' -f1)"
             echo "url=https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$name"
           } >> "$GITHUB_OUTPUT"
+
+      # Both the archive and the binary inside it, so an installed copy can be
+      # checked as well as a download.
+      - name: Attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ steps.archive.outputs.name }}
+            ${{ env.BINARY }}
 
       - name: Publish
         env:

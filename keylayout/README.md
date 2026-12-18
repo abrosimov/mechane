@@ -93,6 +93,14 @@ strict memory safety rejects them anywhere else.
 brew install abrosimov/tap/mechane-keylayout
 ```
 
+The released binary is signed with a Developer ID and notarised by Apple, and
+GitHub attests that the release workflow built it. To check a download or an
+installed copy:
+
+```
+gh attestation verify "$(command -v mechane-keylayout)" --repo abrosimov/mechane
+```
+
 ### Installing the layouts by hand
 
 Without a provisioning tool, on each Mac:
@@ -112,8 +120,11 @@ Input Sources, then delete `~/Library/Keyboard Layouts/Prog.bundle`.
 
 1. Set `let version` in `Sources/mechane-keylayout/main.swift` and merge.
 2. Tag the merge commit `keylayout/vX.Y.Z` and push the tag.
-3. `release-keylayout` tests, builds the universal binary, publishes it as a
-   GitHub release and opens a pull request in `abrosimov/homebrew-tap` that
+3. `release-keylayout` tests, builds the universal binary, signs it with the
+   Developer ID, notarises it, attests the binary and its archive, publishes
+   them as a GitHub release and opens a pull request in `abrosimov/homebrew-tap` that
    points `Formula/mechane-keylayout.rb` at it. That step needs the repository
    secret `HOMEBREW_TAP_TOKEN`; without it, update `url`, `version` and
-   `sha256` in the formula by hand.
+   `sha256` in the formula by hand. Signing and notarisation need the secrets
+   listed at the top of `.github/workflows/release-keylayout.yml`; without
+   them the release fails instead of publishing an unsigned binary.
