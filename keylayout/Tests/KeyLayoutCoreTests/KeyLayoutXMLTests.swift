@@ -18,6 +18,11 @@ struct KeyLayoutXMLTests {
         ("\r", "&#x000D;"),
         ("\u{1B}", "&#x001B;"),
         ("\u{7F}", "&#x007F;"),
+        ("\u{80}", "&#x0080;"),
+        ("\u{85}", "&#x0085;"),
+        ("\u{9F}", "&#x009F;"),
+        ("\u{A0}", "\u{A0}"),
+        ("\u{2028}", "&#x2028;"),
         ("ё", "ё"),
     ])
     func escapesMarkupAndControlCharacters(text: String, expected: String) {
