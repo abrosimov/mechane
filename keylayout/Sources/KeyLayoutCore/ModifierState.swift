@@ -4,33 +4,43 @@
 /// are told apart.
 public enum ModifierState: CaseIterable, Sendable, Hashable {
     case base
-    case shift
     case caps
-    case shiftCaps
-    case option
-    case shiftOption
     case capsOption
-    case shiftCapsOption
     case command
-    case shiftCommand
     case control
+    case option
+    case shift
+    case shiftCaps
+    case shiftCapsOption
+    case shiftCommand
+    case shiftOption
+
+    /// Carbon's cmdKey, shiftKey, alphaLock, optionKey and controlKey shifted
+    /// right by 8. KeyLayoutCore makes no system calls, so it spells them out
+    /// instead of importing Carbon.
+    private enum CarbonModifierBit {
+        static let command: UInt32 = 1
+        static let shift: UInt32 = 2
+        static let alphaLock: UInt32 = 4
+        static let option: UInt32 = 8
+        static let control: UInt32 = 16
+    }
 
     /// The state as UCKeyTranslate takes it: the Carbon modifier flags
-    /// shifted right by 8 (cmdKey 1, shiftKey 2, alphaLock 4, optionKey 8,
-    /// controlKey 16).
+    /// shifted right by 8.
     public var carbonKeyState: UInt32 {
         switch self {
         case .base: 0
-        case .shift: 2
-        case .caps: 4
-        case .shiftCaps: 2 | 4
-        case .option: 8
-        case .shiftOption: 2 | 8
-        case .capsOption: 4 | 8
-        case .shiftCapsOption: 2 | 4 | 8
-        case .command: 1
-        case .shiftCommand: 1 | 2
-        case .control: 16
+        case .caps: CarbonModifierBit.alphaLock
+        case .capsOption: CarbonModifierBit.alphaLock | CarbonModifierBit.option
+        case .command: CarbonModifierBit.command
+        case .control: CarbonModifierBit.control
+        case .option: CarbonModifierBit.option
+        case .shift: CarbonModifierBit.shift
+        case .shiftCaps: CarbonModifierBit.shift | CarbonModifierBit.alphaLock
+        case .shiftCapsOption: CarbonModifierBit.shift | CarbonModifierBit.alphaLock | CarbonModifierBit.option
+        case .shiftCommand: CarbonModifierBit.shift | CarbonModifierBit.command
+        case .shiftOption: CarbonModifierBit.shift | CarbonModifierBit.option
         }
     }
 

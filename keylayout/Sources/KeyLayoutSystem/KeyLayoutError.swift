@@ -3,8 +3,8 @@ import Carbon
 public enum KeyLayoutError: Error, CustomStringConvertible {
     case inputSourceNotFound(String)
     case noKeyLayoutData(String)
-    case translateFailed(id: String, key: UInt16, status: OSStatus)
     case systemCall(String, OSStatus)
+    case translateFailed(id: String, key: UInt16, status: OSStatus)
 
     public var description: String {
         switch self {

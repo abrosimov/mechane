@@ -9,29 +9,28 @@ public enum ProgrammerSymbols {
         public let shifted: String
     }
 
-    /// Virtual key codes of the ANSI layout (Carbon kVK_ANSI_*).
-    public static let usANSI: [UInt16: Pair] = [
-        50: Pair(plain: "`", shifted: "~"),
-        18: Pair(plain: "1", shifted: "!"),
-        19: Pair(plain: "2", shifted: "@"),
-        20: Pair(plain: "3", shifted: "#"),
-        21: Pair(plain: "4", shifted: "$"),
-        23: Pair(plain: "5", shifted: "%"),
-        22: Pair(plain: "6", shifted: "^"),
-        26: Pair(plain: "7", shifted: "&"),
-        28: Pair(plain: "8", shifted: "*"),
-        25: Pair(plain: "9", shifted: "("),
-        29: Pair(plain: "0", shifted: ")"),
-        27: Pair(plain: "-", shifted: "_"),
-        24: Pair(plain: "=", shifted: "+"),
-        33: Pair(plain: "[", shifted: "{"),
-        30: Pair(plain: "]", shifted: "}"),
-        42: Pair(plain: "\\", shifted: "|"),
-        41: Pair(plain: ";", shifted: ":"),
-        39: Pair(plain: "'", shifted: "\""),
-        43: Pair(plain: ",", shifted: "<"),
-        47: Pair(plain: ".", shifted: ">"),
-        44: Pair(plain: "/", shifted: "?"),
+    public static let usANSI: [ANSIKey: Pair] = [
+        .grave: Pair(plain: "`", shifted: "~"),
+        .digit1: Pair(plain: "1", shifted: "!"),
+        .digit2: Pair(plain: "2", shifted: "@"),
+        .digit3: Pair(plain: "3", shifted: "#"),
+        .digit4: Pair(plain: "4", shifted: "$"),
+        .digit5: Pair(plain: "5", shifted: "%"),
+        .digit6: Pair(plain: "6", shifted: "^"),
+        .digit7: Pair(plain: "7", shifted: "&"),
+        .digit8: Pair(plain: "8", shifted: "*"),
+        .digit9: Pair(plain: "9", shifted: "("),
+        .digit0: Pair(plain: "0", shifted: ")"),
+        .minus: Pair(plain: "-", shifted: "_"),
+        .equal: Pair(plain: "=", shifted: "+"),
+        .leftBracket: Pair(plain: "[", shifted: "{"),
+        .rightBracket: Pair(plain: "]", shifted: "}"),
+        .backslash: Pair(plain: "\\", shifted: "|"),
+        .semicolon: Pair(plain: ";", shifted: ":"),
+        .quote: Pair(plain: "'", shifted: "\""),
+        .comma: Pair(plain: ",", shifted: "<"),
+        .period: Pair(plain: ".", shifted: ">"),
+        .slash: Pair(plain: "/", shifted: "?"),
     ]
 
     /// The table with the Option states of every symbol key replaced by the
@@ -40,7 +39,7 @@ public enum ProgrammerSymbols {
         var patched = table
         for state in ModifierState.allCases where state.hasOption {
             for (key, pair) in usANSI {
-                patched[state, key] = state.hasShift ? pair.shifted : pair.plain
+                patched[state, key.rawValue] = state.hasShift ? pair.shifted : pair.plain
             }
         }
         return patched

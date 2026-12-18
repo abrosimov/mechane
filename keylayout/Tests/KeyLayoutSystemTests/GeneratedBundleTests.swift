@@ -10,6 +10,15 @@ import Testing
 struct GeneratedBundleTests {
     static let dtd = "file://localhost/System/Library/DTDs/KeyboardLayout.dtd"
 
+    /// Foundation's parser reads XML 1.0, which forbids references to control
+    /// characters other than tab, line feed and carriage return. Each becomes
+    /// a placeholder; `output` is plain character data to the DTD.
+    static func asXML10(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: #"<?xml version="1.1""#, with: #"<?xml version="1.0""#)
+            .replacingOccurrences(of: "&#x00(0[0-8BCEF]|1[0-9A-F]);", with: "?", options: .regularExpression)
+    }
+
     @Test func bundleHasAnInfoPlistAndDTDValidLayouts() throws {
         let fileManager = FileManager.default
         let directory = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -41,14 +50,5 @@ struct GeneratedBundleTests {
         #expect(throws: (any Error).self) {
             try XMLDocument(xmlString: invalid, options: [.documentValidate])
         }
-    }
-
-    /// Foundation's parser reads XML 1.0, which forbids references to control
-    /// characters other than tab, line feed and carriage return. Each becomes
-    /// a placeholder; `output` is plain character data to the DTD.
-    static func asXML10(_ text: String) -> String {
-        text
-            .replacingOccurrences(of: #"<?xml version="1.1""#, with: #"<?xml version="1.0""#)
-            .replacingOccurrences(of: "&#x00(0[0-8BCEF]|1[0-9A-F]);", with: "?", options: .regularExpression)
     }
 }

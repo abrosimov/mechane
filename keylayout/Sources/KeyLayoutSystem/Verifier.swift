@@ -2,7 +2,7 @@ import KeyLayoutCore
 
 /// Compares what an installed generated layout types with what it should:
 /// its system source layout with the programmer symbols applied.
-@MainActor
+@preconcurrency @MainActor
 public enum Verifier {
     public struct Report: Sendable {
         public let spec: LayoutSpec

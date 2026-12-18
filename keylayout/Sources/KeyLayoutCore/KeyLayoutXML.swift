@@ -5,6 +5,7 @@
 public enum KeyLayoutXML {
     public static func document(spec: LayoutSpec, table: KeyTable) -> String {
         let states = ModifierState.allCases
+        let defaultIndex = states.firstIndex(of: .base) ?? 0
         var lines: [String] = [
             #"<?xml version="1.1" encoding="UTF-8"?>"#,
             #"<!DOCTYPE keyboard SYSTEM "file://localhost/System/Library/DTDs/KeyboardLayout.dtd">"#,
@@ -13,7 +14,7 @@ public enum KeyLayoutXML {
             "  <layouts>",
             #"    <layout first="0" last="255" modifiers="modifiers" mapSet="keys"/>"#,
             "  </layouts>",
-            #"  <modifierMap id="modifiers" defaultIndex="0">"#,
+            #"  <modifierMap id="modifiers" defaultIndex="\#(defaultIndex)">"#,
         ]
         for (index, state) in states.enumerated() {
             lines.append(#"    <keyMapSelect mapIndex="\#(index)">"#)
@@ -53,7 +54,7 @@ public enum KeyLayoutXML {
             case "\"": result += "&quot;"
             case "'": result += "&apos;"
             default:
-                if scalar.value < 0x20 || scalar.value == 0x7F {
+                if scalar.isASCIIControl {
                     result += "&#x" + hex4(scalar.value) + ";"
                 } else {
                     result.unicodeScalars.append(scalar)
@@ -64,7 +65,9 @@ public enum KeyLayoutXML {
     }
 
     static func hex4(_ value: UInt32) -> String {
-        let digits = String(value, radix: 16, uppercase: true)
-        return String(repeating: "0", count: max(0, 4 - digits.count)) + digits
+        let width = 4
+        let hexadecimal = 16
+        let digits = String(value, radix: hexadecimal, uppercase: true)
+        return String(repeating: "0", count: max(0, width - digits.count)) + digits
     }
 }

@@ -44,8 +44,9 @@ enum CarbonBridge {
     ) throws(CarbonStatus) -> String? {
         var deadKeyState: UInt32 = 0
         var length = 0
-        var chars = [UniChar](repeating: 0, count: 16)
-        let capacity = chars.count
+        // Longer than any one key's output in the system layouts.
+        let capacity = 16
+        var chars = [UniChar](repeating: 0, count: capacity)
         let status: OSStatus = unsafe layout.withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else { return OSStatus(paramErr) }
             return unsafe UCKeyTranslate(

@@ -1,7 +1,7 @@
 import KeyLayoutCore
 
 /// Builds the bundle `mechane-keylayout generate` writes.
-@MainActor
+@preconcurrency @MainActor
 public enum Generator {
     /// Every programmer layout, read from its system source layout and patched.
     public static func programmerBundle(version: String) throws -> LayoutBundle {

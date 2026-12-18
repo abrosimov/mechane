@@ -28,13 +28,14 @@ struct UsageError: Error, CustomStringConvertible {
 
 /// `--name value` pairs; a name may repeat.
 func options(_ arguments: ArraySlice<String>) throws -> [String: [String]] {
+    let prefix = "--"
     var result: [String: [String]] = [:]
     var rest = arguments
     while let name = rest.popFirst() {
-        guard name.hasPrefix("--"), let value = rest.popFirst() else {
+        guard name.hasPrefix(prefix), let value = rest.popFirst() else {
             throw UsageError(description: "expected --option value, got \(name)")
         }
-        result[String(name.dropFirst(2)), default: []].append(value)
+        result[String(name.dropFirst(prefix.count)), default: []].append(value)
     }
     return result
 }
@@ -56,7 +57,7 @@ func run(_ arguments: [String]) throws -> Int32 {
     case "verify": return try verify()
     case "version":
         print(version)
-        return 0
+        return ExitStatus.success
     default:
         throw UsageError(description: "unknown command \(command)")
     }
@@ -66,7 +67,7 @@ func run(_ arguments: [String]) throws -> Int32 {
 func generate(_ opts: [String: [String]]) throws -> Int32 {
     let output = URL(fileURLWithPath: try single(opts, "output"), isDirectory: true)
     print(try Generator.programmerBundle(version: version).write(into: output).path)
-    return 0
+    return ExitStatus.success
 }
 
 @MainActor
@@ -81,7 +82,7 @@ func enable(_ opts: [String: [String]]) throws -> Int32 {
         changed = try InputSources.disable(id) || changed
     }
     print(changed ? "changed" : "ok")
-    return 0
+    return ExitStatus.success
 }
 
 @MainActor
@@ -102,15 +103,15 @@ func verify() throws -> Int32 {
         passed = passed && report.passed && report.status.enabled
         print(report.passed ? "  keys: ok" : "  keys: \(report.differences.count) differences")
     }
-    return passed ? 0 : 1
+    return passed ? ExitStatus.success : ExitStatus.failure
 }
 
 do {
     exit(try run(Array(CommandLine.arguments.dropFirst())))
 } catch let error as UsageError {
     FileHandle.standardError.write(Data("mechane-keylayout: \(error)\n\n\(usage)\n".utf8))
-    exit(2)
+    exit(ExitStatus.usage)
 } catch {
     FileHandle.standardError.write(Data("mechane-keylayout: \(error)\n".utf8))
-    exit(1)
+    exit(ExitStatus.failure)
 }

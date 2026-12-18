@@ -1,6 +1,35 @@
 /// One generated layout: which system layout it copies and how the system
 /// knows it.
 public struct LayoutSpec: Equatable, Sendable {
+    /// `keyboard` element IDs of the programmer layouts, one in the Roman and
+    /// one in the Cyrillic range.
+    private enum KeyboardID {
+        static let enProg = -2_401
+        static let ruProg = -19_601
+    }
+
+    public static let bundleIdentifier = "tech.abrosimov.keylayout.prog"
+    public static let bundleName = "Prog"
+
+    /// English and Russian with Option (+ Shift) + any symbol key typing the
+    /// US symbol.
+    public static let programmer: [Self] = [
+        Self(
+            name: "EN-Prog",
+            keyboardID: KeyboardID.enProg,
+            sourceID: "com.apple.keylayout.ABC",
+            inputSourceID: "tech.abrosimov.keylayout.enprog",
+            language: "en"
+        ),
+        Self(
+            name: "RU-Prog",
+            keyboardID: KeyboardID.ruProg,
+            sourceID: "com.apple.keylayout.RussianWin",
+            inputSourceID: "tech.abrosimov.keylayout.ruprog",
+            language: "ru"
+        ),
+    ]
+
     /// Display name, also the `.keylayout` file name.
     public let name: String
     /// The `id` of the `keyboard` element. Negative for Unicode layouts; the
@@ -21,26 +50,4 @@ public struct LayoutSpec: Equatable, Sendable {
         self.inputSourceID = inputSourceID
         self.language = language
     }
-
-    public static let bundleIdentifier = "tech.abrosimov.keylayout.prog"
-    public static let bundleName = "Prog"
-
-    /// English and Russian with Option (+ Shift) + any symbol key typing the
-    /// US symbol.
-    public static let programmer: [Self] = [
-        Self(
-            name: "EN-Prog",
-            keyboardID: -2_401,
-            sourceID: "com.apple.keylayout.ABC",
-            inputSourceID: "tech.abrosimov.keylayout.enprog",
-            language: "en"
-        ),
-        Self(
-            name: "RU-Prog",
-            keyboardID: -19_601,
-            sourceID: "com.apple.keylayout.RussianWin",
-            inputSourceID: "tech.abrosimov.keylayout.ruprog",
-            language: "ru"
-        ),
-    ]
 }

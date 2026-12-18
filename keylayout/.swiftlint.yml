@@ -1,5 +1,5 @@
 # Every SwiftLint rule is on, and `--strict` makes each finding an error. The
-# rules turned off below fall into four groups; anything not listed applies,
+# rules turned off below fall into two groups; anything not listed applies,
 # including opt-in rules that later SwiftLint releases add.
 included:
   - Sources
@@ -41,19 +41,6 @@ disabled_rules:
   - vertical_whitespace_between_cases
   - vertical_whitespace_closing_braces
   - vertical_whitespace_opening_braces
-
-  # Ordering and grouping rules that would rearrange meaningful order or split
-  # code without making it safer. Enum case order can carry meaning (the
-  # keyMap index of each modifier state).
-  - no_grouping_extension
-  - required_deinit
-  - sorted_enum_cases
-  - type_contents_order
-
-  # Not applicable here: key codes, modifier bits and layout IDs are data
-  # tables, and an executable built in Swift 6 mode has no Swift 5 clients.
-  - incompatible_concurrency_annotation
-  - no_magic_numbers
 
 force_cast: error
 force_try: error
