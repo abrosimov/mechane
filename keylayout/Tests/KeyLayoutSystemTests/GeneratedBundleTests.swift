@@ -10,6 +10,15 @@ import Testing
 struct GeneratedBundleTests {
     static let dtd = "file://localhost/System/Library/DTDs/KeyboardLayout.dtd"
 
+    /// Foundation's parser reads XML 1.0, which forbids references to control
+    /// characters other than tab, line feed and carriage return. Each becomes
+    /// a placeholder; `output` is plain character data to the DTD.
+    static func asXML10(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: #"<?xml version="1.1""#, with: #"<?xml version="1.0""#)
+            .replacingOccurrences(of: "&#x00(0[0-8BCEF]|1[0-9A-F]);", with: "?", options: .regularExpression)
+    }
+
     @Test func bundleHasAnInfoPlistAndDTDValidLayouts() throws {
         let fileManager = FileManager.default
         let directory = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -18,11 +27,8 @@ struct GeneratedBundleTests {
 
         let bundleURL = try Generator.programmerBundle(version: "0.0.0").write(into: directory)
 
-        let infoData = try Data(contentsOf: bundleURL.appendingPathComponent("Contents/Info.plist"))
-        let info = try #require(
-            try PropertyListSerialization.propertyList(from: infoData, format: nil) as? [String: Any]
-        )
-        #expect(info["CFBundleIdentifier"] as? String == LayoutSpec.bundleIdentifier)
+        let bundle = try #require(Bundle(url: bundleURL))
+        #expect(bundle.bundleIdentifier == LayoutSpec.bundleIdentifier)
         for spec in LayoutSpec.programmer {
             let url = bundleURL.appendingPathComponent("Contents/Resources/\(spec.name).keylayout")
             let text = try String(contentsOf: url, encoding: .utf8)
@@ -41,14 +47,5 @@ struct GeneratedBundleTests {
         #expect(throws: (any Error).self) {
             try XMLDocument(xmlString: invalid, options: [.documentValidate])
         }
-    }
-
-    /// Foundation's parser reads XML 1.0, which forbids references to control
-    /// characters other than tab, line feed and carriage return. Each becomes
-    /// a placeholder; `output` is plain character data to the DTD.
-    static func asXML10(_ text: String) -> String {
-        text
-            .replacingOccurrences(of: #"<?xml version="1.1""#, with: #"<?xml version="1.0""#)
-            .replacingOccurrences(of: "&#x00(0[0-8BCEF]|1[0-9A-F]);", with: "?", options: .regularExpression)
     }
 }

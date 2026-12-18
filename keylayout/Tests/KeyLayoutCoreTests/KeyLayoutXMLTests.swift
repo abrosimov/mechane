@@ -18,6 +18,11 @@ struct KeyLayoutXMLTests {
         ("\r", "&#x000D;"),
         ("\u{1B}", "&#x001B;"),
         ("\u{7F}", "&#x007F;"),
+        ("\u{80}", "&#x0080;"),
+        ("\u{85}", "&#x0085;"),
+        ("\u{9F}", "&#x009F;"),
+        ("\u{A0}", "\u{A0}"),
+        ("\u{2028}", "&#x2028;"),
         ("ё", "ё"),
     ])
     func escapesMarkupAndControlCharacters(text: String, expected: String) {
@@ -60,10 +65,7 @@ struct KeyLayoutXMLTests {
             identifier: "tech.abrosimov.keylayout.test", name: "Test", version: "1.0",
             layouts: [(spec: Self.spec, table: KeyTable())]
         )
-        let plist = try PropertyListSerialization.propertyList(from: bundle.infoPlist(), format: nil)
-        let info = try #require(plist as? [String: Any])
-        let entry = try #require(info["KLInfo_Test"] as? [String: Any])
-        #expect(entry["TISInputSourceID"] as? String == "tech.abrosimov.keylayout.test")
-        #expect(entry["TISIntendedLanguage"] as? String == "en")
+        let info = try PropertyListDecoder().decode(TestBundleInfo.self, from: bundle.infoPlist())
+        #expect(info.test == LayoutInfo(inputSourceID: "tech.abrosimov.keylayout.test", intendedLanguage: "en"))
     }
 }

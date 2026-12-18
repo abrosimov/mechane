@@ -1,5 +1,5 @@
 # Every SwiftLint rule is on, and `--strict` makes each finding an error. The
-# rules turned off below fall into four groups; anything not listed applies,
+# rules turned off below fall into two groups; anything not listed applies,
 # including opt-in rules that later SwiftLint releases add.
 included:
   - Sources
@@ -42,19 +42,6 @@ disabled_rules:
   - vertical_whitespace_closing_braces
   - vertical_whitespace_opening_braces
 
-  # Ordering and grouping rules that would rearrange meaningful order or split
-  # code without making it safer. Enum case order can carry meaning (the
-  # keyMap index of each modifier state).
-  - no_grouping_extension
-  - required_deinit
-  - sorted_enum_cases
-  - type_contents_order
-
-  # Not applicable here: key codes, modifier bits and layout IDs are data
-  # tables, and an executable built in Swift 6 mode has no Swift 5 clients.
-  - incompatible_concurrency_annotation
-  - no_magic_numbers
-
 force_cast: error
 force_try: error
 force_unwrapping: error
@@ -64,7 +51,43 @@ custom_rules:
   # A tool reports a failure and exits non-zero; it never traps.
   no_trapping_calls:
     name: No trapping calls
-    regex: '\b(fatalError|precondition|preconditionFailure|assert|assertionFailure)\s*\('
+    regex: '\b(fatalError|precondition|preconditionFailure|dispatchPrecondition|assert|assertionFailure|abort|unsafeBitCast|assumeIsolated)\s*[({]'
     match_kinds: identifier
     message: "Throw an error or return a fallback instead of stopping the process."
+    severity: error
+
+  # Standard library calls that trap on input the type system lets through.
+  no_trapping_collection_calls:
+    name: No trapping collection calls
+    regex: '\b(uniqueKeysWithValues\s*:|(removeFirst|removeLast)\s*\(\s*\)|unsafelyUnwrapped\b)'
+    excluded_match_kinds: [comment, doccomment, string]
+    message: "Use Dictionary(_:uniquingKeysWith:), popFirst(), popLast() or an optional binding, which cannot trap."
+    severity: error
+
+  # Foundation calls that raise an Objective-C exception, which Swift cannot
+  # catch, instead of throwing.
+  no_raising_file_handle_calls:
+    name: No raising FileHandle calls
+    regex: '\b(readDataToEndOfFile|seekToEndOfFile|readData\s*\(\s*ofLength)\b|\bFileHandle\.\w+\.write\(\s*(?!contentsOf:)'
+    excluded_match_kinds: [comment, doccomment, string]
+    message: "Use the throwing write(contentsOf:), readToEnd(), read(upToCount:) or seekToEnd()."
+    severity: error
+
+  # Unsafe code lives in one bridge file per C API; strict memory safety makes
+  # it carry `unsafe` but does not say where, and flags neither
+  # `@unchecked Sendable` nor `nonisolated(unsafe)`.
+  unsafe_outside_bridge:
+    name: Unsafe code outside the bridge
+    regex: '\bunsafe\b|\bUnsafe\w*Pointer\b|\bwithUnsafe\w*\b|\bUnmanaged\b|nonisolated\s*\(\s*unsafe\s*\)|unowned\s*\(\s*unsafe\s*\)|@unchecked\s+Sendable'
+    excluded_match_kinds: [comment, doccomment, string]
+    excluded: '.*Bridge\.swift$'
+    message: "Move unsafe code into the C API's bridge file."
+    severity: error
+
+  # A dangling unowned reference traps; weak makes the absence explicit.
+  no_unowned:
+    name: No unowned references
+    regex: '\bunowned\b'
+    excluded_match_kinds: [comment, doccomment, string]
+    message: "Use weak and handle nil instead of unowned."
     severity: error

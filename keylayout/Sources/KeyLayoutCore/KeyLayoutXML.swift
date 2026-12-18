@@ -4,7 +4,8 @@
 /// Escape, the arrows and other function keys type as character references.
 public enum KeyLayoutXML {
     public static func document(spec: LayoutSpec, table: KeyTable) -> String {
-        let states = ModifierState.allCases
+        // The base state comes first, so it is key map 0, the default.
+        let states = [ModifierState.base] + ModifierState.allCases.filter { $0 != .base }
         var lines: [String] = [
             #"<?xml version="1.1" encoding="UTF-8"?>"#,
             #"<!DOCTYPE keyboard SYSTEM "file://localhost/System/Library/DTDs/KeyboardLayout.dtd">"#,
@@ -41,8 +42,12 @@ public enum KeyLayoutXML {
         return max(1, lengths.max() ?? 1)
     }
 
-    /// Markup characters and every non-printing ASCII character become
-    /// character references; everything else stays literal.
+    /// Markup characters and every character a parser would not read back
+    /// as written become character references; everything else stays
+    /// literal. That is every control character (C0, DEL and C1): XML 1.1
+    /// allows most of them only as references and normalises tab, line feed,
+    /// carriage return and U+0085 in attribute values. U+2028 is a line end
+    /// in XML 1.1 and would be read as a line feed.
     static func escape(_ text: String) -> String {
         var result = ""
         for scalar in text.unicodeScalars {
@@ -53,7 +58,7 @@ public enum KeyLayoutXML {
             case "\"": result += "&quot;"
             case "'": result += "&apos;"
             default:
-                if scalar.value < 0x20 || scalar.value == 0x7F {
+                if scalar.properties.generalCategory == .control || scalar == "\u{2028}" {
                     result += "&#x" + hex4(scalar.value) + ";"
                 } else {
                     result.unicodeScalars.append(scalar)
@@ -64,7 +69,9 @@ public enum KeyLayoutXML {
     }
 
     static func hex4(_ value: UInt32) -> String {
-        let digits = String(value, radix: 16, uppercase: true)
-        return String(repeating: "0", count: max(0, 4 - digits.count)) + digits
+        let width = 4
+        let hexadecimal = 16
+        let digits = String(value, radix: hexadecimal, uppercase: true)
+        return String(repeating: "0", count: max(0, width - digits.count)) + digits
     }
 }

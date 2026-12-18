@@ -3,7 +3,7 @@ import Foundation
 
 /// Finds, registers, enables and disables input sources of the current user.
 /// None of this needs administrator rights.
-@MainActor
+@preconcurrency @MainActor
 public enum InputSources {
     public struct Status: Equatable, Sendable {
         public let id: String

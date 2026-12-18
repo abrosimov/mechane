@@ -4,7 +4,7 @@ import KeyLayoutCore
 
 /// Reads what an installed layout types, through the same UCKeyTranslate call
 /// text input uses.
-@MainActor
+@preconcurrency @MainActor
 public enum LayoutReader {
     /// The ANSI keyboard type. Karabiner-Elements presents every keyboard it
     /// handles as one ANSI virtual keyboard, so this is the type the layouts
