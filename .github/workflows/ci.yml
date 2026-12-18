@@ -42,6 +42,8 @@ jobs:
   keylayout:
     name: keylayout
     runs-on: macos-26
+    # A green run takes under two minutes.
+    timeout-minutes: 15
     env:
       # Xcode 26.6 ships Swift 6.3.3, the version keylayout/.swift-version
       # names for local work. Change both together.
@@ -53,12 +55,14 @@ jobs:
           persist-credentials: false
 
       # Fetches the SwiftLint plugin and its binary; the only network step.
+      # Backs off exponentially with jitter, within the step's own cap.
       - name: Resolve packages
+        timeout-minutes: 5
         run: |
           for attempt in 1 2 3; do
             swift package --package-path keylayout resolve && exit 0
             echo "::warning::swift package resolve failed (attempt $attempt of 3)"
-            sleep $((attempt * 10 + RANDOM % 5))
+            sleep $(( (5 << attempt) + RANDOM % 5 ))
           done
           exit 1
 

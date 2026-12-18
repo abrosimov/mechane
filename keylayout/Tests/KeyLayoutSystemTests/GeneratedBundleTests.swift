@@ -27,11 +27,8 @@ struct GeneratedBundleTests {
 
         let bundleURL = try Generator.programmerBundle(version: "0.0.0").write(into: directory)
 
-        let infoData = try Data(contentsOf: bundleURL.appendingPathComponent("Contents/Info.plist"))
-        let info = try #require(
-            try PropertyListSerialization.propertyList(from: infoData, format: nil) as? [String: Any]
-        )
-        #expect(info["CFBundleIdentifier"] as? String == LayoutSpec.bundleIdentifier)
+        let bundle = try #require(Bundle(url: bundleURL))
+        #expect(bundle.bundleIdentifier == LayoutSpec.bundleIdentifier)
         for spec in LayoutSpec.programmer {
             let url = bundleURL.appendingPathComponent("Contents/Resources/\(spec.name).keylayout")
             let text = try String(contentsOf: url, encoding: .utf8)

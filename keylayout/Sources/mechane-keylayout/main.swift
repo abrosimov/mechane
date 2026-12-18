@@ -106,12 +106,19 @@ func verify() throws -> Int32 {
     return passed ? ExitStatus.success : ExitStatus.failure
 }
 
+/// Writes to standard error. `write(contentsOf:)` throws where the legacy
+/// `write(_:)` raises an Objective-C exception that aborts the process; when
+/// standard error itself fails, the exit status alone carries the outcome.
+func report(_ message: String) {
+    try? FileHandle.standardError.write(contentsOf: Data(message.utf8))
+}
+
 do {
     exit(try run(Array(CommandLine.arguments.dropFirst())))
 } catch let error as UsageError {
-    FileHandle.standardError.write(Data("mechane-keylayout: \(error)\n\n\(usage)\n".utf8))
+    report("mechane-keylayout: \(error)\n\n\(usage)\n")
     exit(ExitStatus.usage)
 } catch {
-    FileHandle.standardError.write(Data("mechane-keylayout: \(error)\n".utf8))
+    report("mechane-keylayout: \(error)\n")
     exit(ExitStatus.failure)
 }

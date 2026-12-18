@@ -59,6 +59,35 @@ custom_rules:
   # Standard library calls that trap on input the type system lets through.
   no_trapping_collection_calls:
     name: No trapping collection calls
-    regex: '\b(uniqueKeysWithValues\s*:|(removeFirst|removeLast)\s*\(\s*\))'
-    message: "Use Dictionary(_:uniquingKeysWith:), popFirst() or popLast(), which cannot trap."
+    regex: '\b(uniqueKeysWithValues\s*:|(removeFirst|removeLast)\s*\(\s*\)|unsafelyUnwrapped\b)'
+    excluded_match_kinds: [comment, doccomment, string]
+    message: "Use Dictionary(_:uniquingKeysWith:), popFirst(), popLast() or an optional binding, which cannot trap."
+    severity: error
+
+  # Foundation calls that raise an Objective-C exception, which Swift cannot
+  # catch, instead of throwing.
+  no_raising_file_handle_calls:
+    name: No raising FileHandle calls
+    regex: '\b(readDataToEndOfFile|seekToEndOfFile|readData\s*\(\s*ofLength)\b|\bFileHandle\.\w+\.write\(\s*(?!contentsOf:)'
+    excluded_match_kinds: [comment, doccomment, string]
+    message: "Use the throwing write(contentsOf:), readToEnd(), read(upToCount:) or seekToEnd()."
+    severity: error
+
+  # Unsafe code lives in one bridge file per C API; strict memory safety makes
+  # it carry `unsafe` but does not say where, and flags neither
+  # `@unchecked Sendable` nor `nonisolated(unsafe)`.
+  unsafe_outside_bridge:
+    name: Unsafe code outside the bridge
+    regex: '\bunsafe\b|\bUnsafe\w*Pointer\b|\bwithUnsafe\w*\b|\bUnmanaged\b|nonisolated\s*\(\s*unsafe\s*\)|unowned\s*\(\s*unsafe\s*\)|@unchecked\s+Sendable'
+    excluded_match_kinds: [comment, doccomment, string]
+    excluded: '.*Bridge\.swift$'
+    message: "Move unsafe code into the C API's bridge file."
+    severity: error
+
+  # A dangling unowned reference traps; weak makes the absence explicit.
+  no_unowned:
+    name: No unowned references
+    regex: '\bunowned\b'
+    excluded_match_kinds: [comment, doccomment, string]
+    message: "Use weak and handle nil instead of unowned."
     severity: error
