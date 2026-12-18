@@ -51,7 +51,14 @@ custom_rules:
   # A tool reports a failure and exits non-zero; it never traps.
   no_trapping_calls:
     name: No trapping calls
-    regex: '\b(fatalError|precondition|preconditionFailure|assert|assertionFailure)\s*\('
+    regex: '\b(fatalError|precondition|preconditionFailure|dispatchPrecondition|assert|assertionFailure|abort|unsafeBitCast|assumeIsolated)\s*[({]'
     match_kinds: identifier
     message: "Throw an error or return a fallback instead of stopping the process."
+    severity: error
+
+  # Standard library calls that trap on input the type system lets through.
+  no_trapping_collection_calls:
+    name: No trapping collection calls
+    regex: '\b(uniqueKeysWithValues\s*:|(removeFirst|removeLast)\s*\(\s*\))'
+    message: "Use Dictionary(_:uniquingKeysWith:), popFirst() or popLast(), which cannot trap."
     severity: error
