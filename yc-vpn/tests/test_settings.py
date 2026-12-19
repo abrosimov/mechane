@@ -31,16 +31,20 @@ def test_parse_duration_rejects_text_that_is_not_a_duration(text: str) -> None:
 
 @pytest.mark.parametrize(
     ("seconds", "text"),
-    [(0, "never"), (7200, "2h"), (5400, "1h30m"), (2700, "45m")],
+    [(0, "never"), (7200, "2h"), (5400, "1h30m"), (2700, "45m"), (-1, "-1s")],
 )
 def test_format_duration_writes_the_largest_units(seconds: int, text: str) -> None:
     assert format_duration(seconds) == text
 
 
-@pytest.mark.parametrize("seconds", [60, -1])
-def test_settings_reject_an_idle_timeout_below_five_minutes(seconds: int) -> None:
-    with pytest.raises(SettingsError, match="idle timeout"):
+@pytest.mark.parametrize(("seconds", "shown"), [(60, "1m"), (-1, "-1s")])
+def test_settings_reject_an_idle_timeout_below_five_minutes(
+    seconds: int, shown: str
+) -> None:
+    with pytest.raises(SettingsError) as caught:
         _ = Settings(idle_timeout_seconds=seconds)
+
+    assert str(caught.value) == f"idle timeout {shown} is neither 0 nor at least 5m"
 
 
 @pytest.mark.parametrize("seconds", [0, 300])

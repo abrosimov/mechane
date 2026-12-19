@@ -890,23 +890,29 @@ def add_unlabelled_disk(yc: FakeYc) -> None:
     yc.disks.append(FakeDisk("disk-x", labels={}))
 
 
+def foreign_message(kind: str) -> str:
+    return (
+        f"the {kind} named yc-vpn exists without the label managed-by=yc-vpn; "
+        "yc-vpn did not create it and leaves it alone. Rename or delete it"
+    )
+
+
 @pytest.mark.parametrize(
-    "leftover",
+    ("leftover", "kind"),
     [
-        pytest.param(add_unlabelled_address, id="address"),
-        pytest.param(add_unlabelled_disk, id="disk"),
+        pytest.param(add_unlabelled_address, "static IP", id="address"),
+        pytest.param(add_unlabelled_disk, "disk", id="disk"),
     ],
 )
 def test_unlabelled_leftovers_stop_the_creation(
-    world: World, leftover: Callable[[FakeYc], None]
+    world: World, leftover: Callable[[FakeYc], None], kind: str
 ) -> None:
     leftover(world.yc)
 
-    with pytest.raises(
-        ForeignResourceError, match="without the label managed-by=yc-vpn"
-    ):
+    with pytest.raises(ForeignResourceError) as caught:
         _ = world.deployment.up(UpRequest(store=KEYCHAIN))
 
+    assert str(caught.value) == foreign_message(kind)
     assert world.yc.mutations() == []
 
 
@@ -935,9 +941,10 @@ def test_an_unlabelled_instance_is_left_alone(
 ) -> None:
     world.yc.instances.append(FakeInstance("instance-x", A, "RUNNING", labels={}))
 
-    with pytest.raises(ForeignResourceError, match="instance named yc-vpn exists"):
+    with pytest.raises(ForeignResourceError) as caught:
         command(world.deployment)
 
+    assert str(caught.value) == foreign_message("instance")
     assert world.yc.mutations() == []
 
 
@@ -953,9 +960,10 @@ def test_destroy_leaves_an_unlabelled_address_or_disk_alone(
 ) -> None:
     foreign(world.yc)
 
-    with pytest.raises(ForeignResourceError, match=f"a {kind} named yc-vpn"):
+    with pytest.raises(ForeignResourceError) as caught:
         _ = world.deployment.destroy_plan()
 
+    assert str(caught.value) == foreign_message(kind)
     assert world.yc.mutations() == []
 
 
