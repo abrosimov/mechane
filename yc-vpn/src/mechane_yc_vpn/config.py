@@ -21,10 +21,15 @@ from google.protobuf.json_format import ParseError
 
 from mechane.yc_vpn.config.v1 import config_pb2
 from mechane_yc_vpn.errors import YcVpnError
-from mechane_yc_vpn.messages import InvalidJsonError, load_json, parse_object, to_json
+from mechane_yc_vpn.messages import (
+    InvalidJsonError,
+    JsonValue,
+    load_json,
+    parse_object,
+    to_json,
+)
 from mechane_yc_vpn.settings import Settings
 from mechane_yc_vpn.stores import StoreChoice, parse_store_kind
-from mechane_yc_vpn.yc import JsonValue
 
 _CONFIG_VERSION: Final = 1
 _CONFIG_FILE: Final = "config.json"

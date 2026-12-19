@@ -22,8 +22,13 @@ from google.protobuf.json_format import ParseError
 
 from mechane.yc_vpn.openbao.v1 import kv_pb2
 from mechane_yc_vpn.errors import YcVpnError
-from mechane_yc_vpn.messages import InvalidJsonError, load_json, parse_object, to_json
-from mechane_yc_vpn.yc import JsonValue
+from mechane_yc_vpn.messages import (
+    InvalidJsonError,
+    JsonValue,
+    load_json,
+    parse_object,
+    to_json,
+)
 
 type StoreKind = Literal["keychain", "openbao", "keyring"]
 

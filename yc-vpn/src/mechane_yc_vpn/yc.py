@@ -5,21 +5,28 @@ format and a timeout apply to all of them alike, and so that everything above
 it can run against a fake that implements ``Yc``.
 """
 
-import json
 import os
 import re
 import shutil
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol, Self
 
 from mechane_yc_vpn.errors import YcVpnError
+from mechane_yc_vpn.messages import InvalidJsonError, JsonValue, load_json
 
-type JsonValue = (
-    bool | int | float | str | Sequence[JsonValue] | Mapping[str, JsonValue] | None
-)
+__all__ = [
+    "CHANGE_TIMEOUT",
+    "READ_TIMEOUT",
+    "JsonValue",
+    "Yc",
+    "YcCli",
+    "YcError",
+    "YcFailure",
+    "parse_failure",
+]
 
 READ_TIMEOUT: Final = 60.0
 # A synchronous create, start, stop or delete waits for the cloud operation.
@@ -107,8 +114,7 @@ class YcCli:
     def run_json(self, args: Sequence[str], *, timeout: float) -> JsonValue:
         output = self.run([*args, "--format", "json"], timeout=timeout)
         try:
-            document: JsonValue = json.loads(output)
-        except json.JSONDecodeError as err:
+            return load_json(output)
+        except InvalidJsonError as err:
             failure = YcFailure(code=None, message=f"printed invalid JSON: {err}")
             raise YcError(args, failure) from err
-        return document

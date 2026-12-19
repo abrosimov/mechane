@@ -17,8 +17,7 @@ from google.protobuf.message import Message
 
 from mechane.yc_vpn.yc.v1 import resources_pb2
 from mechane_yc_vpn.errors import YcVpnError
-from mechane_yc_vpn.messages import parse_object
-from mechane_yc_vpn.yc import JsonValue
+from mechane_yc_vpn.messages import JsonValue, parse_object
 
 
 class YcOutputError(YcVpnError):

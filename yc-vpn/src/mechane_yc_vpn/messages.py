@@ -8,12 +8,14 @@ because ``json.loads`` would silently keep its last value.
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from google.protobuf import json_format
 from google.protobuf.message import Message
 
-from mechane_yc_vpn.yc import JsonValue
+type JsonValue = (
+    bool | int | float | str | Sequence[JsonValue] | Mapping[str, JsonValue] | None
+)
 
 
 class InvalidJsonError(ValueError):
