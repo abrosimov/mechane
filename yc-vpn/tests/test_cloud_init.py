@@ -130,6 +130,64 @@ def test_users_are_declared_only_with_an_ssh_key() -> None:
     assert "users" not in render(ssh_key=None)
 
 
+def test_the_declared_user_is_the_ssh_user_with_passwordless_sudo() -> None:
+    [user] = items(render(ssh_key=SSH_KEY)["users"])
+
+    assert mapping(user) == {
+        "name": "yc-user",
+        "shell": "/bin/bash",
+        "sudo": "ALL=(ALL) NOPASSWD:ALL",
+        "ssh_authorized_keys": [SSH_KEY],
+    }
+
+
+@pytest.mark.parametrize("ssh_key", [None, SSH_KEY], ids=["no key", "key"])
+def test_password_logins_are_switched_off_explicitly(ssh_key: str | None) -> None:
+    document = render(ssh_key=ssh_key)
+
+    assert "ssh_pwauth" in document
+    assert document["ssh_pwauth"] is False
+
+
+def test_the_packages_are_updated_and_installed() -> None:
+    document = render()
+
+    assert document["package_update"] is True
+    assert document["packages"] == ["wireguard", "iptables"]
+
+
+@pytest.mark.parametrize(
+    "wireguard_config",
+    [
+        pytest.param('[Interface]\nPostUp = echo "up" # \\ done\n', id="quotes"),
+        pytest.param("PrivateKey = yes\nAddress: no\n\ttabbed\r\n", id="yaml words"),
+        pytest.param("# comment\n- item\n: colon\n", id="yaml indicators"),
+        pytest.param("caf\u00e9 \u2603 \u2028 end", id="non-ascii"),
+    ],
+)
+def test_file_content_survives_the_document_unchanged(wireguard_config: str) -> None:
+    user_data = render_user_data(
+        wireguard_config=wireguard_config,
+        ssh_public_key=None,
+        idle_timeout_seconds=0,
+    )
+
+    document: JsonValue = json.loads(user_data.removeprefix(HEADER))
+
+    written = files(mapping(document))
+    assert written["/etc/wireguard/wg0.conf"]["content"] == wireguard_config
+
+
+def test_every_file_mode_is_a_string_that_keeps_its_leading_zero() -> None:
+    modes = {
+        path: entry["permissions"] for path, entry in files(render(idle=2700)).items()
+    }
+
+    assert set(modes.values()) == {"0644", "0600", "0755"}
+    assert modes["/etc/wireguard/wg0.conf"] == "0600"
+    assert modes[IDLE_SCRIPT] == "0755"
+
+
 def ready(at: datetime) -> str:
     return f"yc-vpn ready at {int(at.timestamp())}\n"
 

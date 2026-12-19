@@ -170,6 +170,73 @@ def test_qr_text_prints_the_client_config_exactly(
     )
 
 
+def test_qr_text_reads_the_config_from_xdg_config_home(
+    install: Callable[[str, str], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    home_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _ = install(
+        "keyring",
+        f'[ "$1" = get ] && [ "$2" = yc-vpn ] && echo {MASTER} && exit 0\nexit 1\n',
+    )
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    settings = Settings()
+    ConfigStore(xdg / "yc-vpn").save(
+        Config(StoreChoice("keyring"), settings, endpoint_ip="203.0.113.7")
+    )
+    keys = derive_keys(MASTER, settings.clients)
+
+    assert cli.main(["qr", "1", "--text"]) == 0
+
+    assert capsys.readouterr().out == client_config(
+        settings, 1, keys.client_private_keys[0], keys.server_public_key, "203.0.113.7"
+    )
+    assert not (home_dir / ".config").exists()
+
+
+def test_qr_ignores_a_config_under_home_when_xdg_config_home_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    home_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ConfigStore(home_dir / ".config" / "yc-vpn").save(
+        Config(StoreChoice("keyring"), Settings(), endpoint_ip="203.0.113.7")
+    )
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+    assert cli.main(["qr", "1", "--text"]) == 1
+
+    assert capsys.readouterr().err.startswith(
+        f"yc-vpn: error: no deployment is configured in {xdg / 'yc-vpn'}"
+    )
+
+
+def test_up_keeps_its_config_in_xdg_config_home(
+    deployment: DeploymentDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    environments: list[Environment] = []
+
+    def capture(environment: Environment) -> DeploymentDouble:
+        environments.append(environment)
+        return deployment
+
+    monkeypatch.setattr(cli, "Deployment", capture)
+
+    assert cli.main(["up", "--store", "keyring"]) == 0
+
+    [environment] = environments
+    assert environment.configs.directory == xdg / "yc-vpn"
+
+
 def test_zones_are_split_trimmed_and_deduplicated_in_order() -> None:
     arguments = cli.build_parser().parse_args(
         ["up", "--zones", "ru-central1-d, ru-central1-d,ru-central1-a"],

@@ -41,6 +41,7 @@ from mechane_yc_vpn.stores import (
     openbao_connection,
     parse_openbao_secret,
 )
+from mechane_yc_vpn.yc import JsonValue
 
 MASTER = base64.b64encode(bytes(range(32))).decode()
 LOCKED = "security: SecKeychainItemAdd: User interaction is not allowed."
@@ -316,6 +317,88 @@ def test_parse_openbao_secret_without_the_field_raises() -> None:
         _ = parse_openbao_secret({"data": {"data": {"other": "x"}}})
 
 
+def test_parse_openbao_secret_ignores_what_the_schema_does_not_declare() -> None:
+    answer: JsonValue = {
+        "request_id": "7f6c",
+        "lease_duration": 0,
+        "warnings": None,
+        "data": {
+            "data": {"master_key": "x", "note": ["kept", "elsewhere"], "n": 1},
+            "metadata": {"version": 3, "deletion_time": "", "custom_metadata": None},
+        },
+    }
+
+    assert parse_openbao_secret(answer) == "x"
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        pytest.param({}, "without a data object", id="no data"),
+        pytest.param({"data": None}, "without a data object", id="data null"),
+        pytest.param({"data": {}}, "no KV v2 data object", id="no inner data"),
+        pytest.param(
+            {"data": {"data": None}}, "no KV v2 data object", id="inner data null"
+        ),
+        pytest.param(
+            {"data": {"data": {}}}, "no string field 'master_key'", id="no key"
+        ),
+        pytest.param(
+            {"data": {"data": {"master_key": None}}},
+            "no string field 'master_key'",
+            id="key null",
+        ),
+    ],
+)
+def test_parse_openbao_secret_names_the_part_that_is_missing(
+    answer: JsonValue, reason: str
+) -> None:
+    with pytest.raises(StoreError, match=reason):
+        _ = parse_openbao_secret(answer)
+
+
+@pytest.mark.parametrize(
+    ("answer", "secret"),
+    [
+        pytest.param({"data": {"data": {"master_key": 424242}}}, "424242", id="number"),
+        pytest.param(
+            {"data": {"data": {"master_key": ["leak-me"]}}}, "leak-me", id="list"
+        ),
+        pytest.param(
+            {"data": {"data": {"master_key": {"k": "leak-me"}}}}, "leak-me", id="object"
+        ),
+        pytest.param({"data": {"data": {"master_key": True}}}, "True", id="boolean"),
+        pytest.param(["leak-me"], "leak-me", id="answer a list"),
+    ],
+)
+def test_parse_openbao_secret_of_the_wrong_shape_never_repeats_the_value(
+    answer: JsonValue, secret: str
+) -> None:
+    with pytest.raises(StoreError) as caught:
+        _ = parse_openbao_secret(answer)
+
+    assert str(caught.value) == (
+        "OpenBao answered with a KV v2 secret of an unexpected shape"
+    )
+    assert secret not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param({"data": {"data": "leak-me"}}, id="secret a string"),
+        pytest.param({"data": "leak-me"}, id="data a string"),
+    ],
+)
+def test_parse_openbao_secret_with_a_string_for_an_object_gives_no_key(
+    answer: JsonValue,
+) -> None:
+    with pytest.raises(StoreError) as caught:
+        _ = parse_openbao_secret(answer)
+
+    assert "leak-me" not in str(caught.value)
+
+
 @dataclass(frozen=True)
 class Authority:
     key: ec.EllipticCurvePrivateKey
@@ -575,3 +658,71 @@ def test_openbao_server_with_a_certificate_of_another_ca_is_refused(
             _ = bao_store(rogue, pki, home_dir).load()
 
     assert rogue.received == []
+
+
+def test_openbao_load_of_a_body_that_is_not_json_raises(
+    bao: FakeBao, pki: Pki, home_dir: Path
+) -> None:
+    bao.responses["GET", DATA_PATH] = (200, "<html>welcome</html>")
+
+    with pytest.raises(StoreError, match="invalid JSON"):
+        _ = bao_store(bao, pki, home_dir).load()
+
+
+def test_openbao_load_of_a_key_that_is_not_a_string_never_repeats_it(
+    bao: FakeBao, pki: Pki, home_dir: Path
+) -> None:
+    answer = {"data": {"data": {"master_key": ["leak-me"]}}}
+    bao.responses["GET", DATA_PATH] = (200, json.dumps(answer))
+
+    with pytest.raises(StoreError) as caught:
+        _ = bao_store(bao, pki, home_dir).load()
+
+    assert "leak-me" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param('{"errors": ["permission denied", 5]}', id="element a number"),
+        pytest.param('{"errors": [{"code": 3}]}', id="element an object"),
+        pytest.param('{"errors": "permission denied"}', id="errors a string"),
+        pytest.param('{"errors": []}', id="no errors"),
+        pytest.param('{"errors": null}', id="errors null"),
+        pytest.param("[1, 2]", id="a list"),
+        pytest.param("<html>bad gateway</html>", id="not json"),
+        pytest.param("", id="empty body"),
+    ],
+)
+def test_openbao_error_whose_errors_are_not_a_list_of_strings_shows_the_body(
+    bao: FakeBao, pki: Pki, home_dir: Path, body: str
+) -> None:
+    bao.responses["GET", DATA_PATH] = (403, body)
+
+    with pytest.raises(StoreError) as caught:
+        _ = bao_store(bao, pki, home_dir).load()
+
+    assert str(caught.value).endswith(f"HTTP 403: {body}")
+
+
+def test_openbao_error_body_is_stripped_and_cut_to_200_characters(
+    bao: FakeBao, pki: Pki, home_dir: Path
+) -> None:
+    bao.responses["GET", DATA_PATH] = (502, f"\n{'x' * 250}\n")
+
+    with pytest.raises(StoreError) as caught:
+        _ = bao_store(bao, pki, home_dir).load()
+
+    assert str(caught.value).endswith(f"HTTP 502: {'x' * 200}")
+
+
+def test_openbao_save_escapes_a_key_that_is_not_plain_base64(
+    bao: FakeBao, pki: Pki, home_dir: Path
+) -> None:
+    awkward = 'a"b\\c\nd\u00e9'
+    bao.responses["POST", DATA_PATH] = (200, "{}")
+
+    bao_store(bao, pki, home_dir).save(awkward)
+
+    [request] = bao.received
+    assert json.loads(request.body) == {"data": {"master_key": awkward}}

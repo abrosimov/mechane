@@ -1,18 +1,26 @@
 """Parsing the JSON yc prints for instances, addresses, subnets and quotas."""
 
 import re
+from collections.abc import Callable
 from ipaddress import IPv4Network
 
 import pytest
 
 from mechane_yc_vpn.resources import (
     Address,
+    Disk,
     Instance,
+    Network,
     Quota,
+    Subnet,
     YcOutputError,
+    Zone,
     parse_address,
+    parse_disk,
+    parse_folder_cloud_id,
     parse_instance,
     parse_list,
+    parse_network,
     parse_quota_limits,
     parse_subnet,
     parse_zone,
@@ -120,16 +128,40 @@ def test_quota_limit_and_usage_are_counts(document: JsonValue, expected: Quota) 
 
 
 @pytest.mark.parametrize(
-    "limit",
+    ("limit", "shown"),
     [
-        pytest.param(True, id="bool"),
-        pytest.param("many", id="word"),
-        pytest.param(1.5, id="fraction"),
+        pytest.param(True, "True", id="bool"),
+        pytest.param("many", "many", id="word"),
+        pytest.param(1.5, "1.5", id="fraction"),
     ],
 )
-def test_quota_that_is_not_a_count_raises(limit: JsonValue) -> None:
-    with pytest.raises(YcOutputError, match=re.escape("compute.disks.count")):
+def test_quota_that_is_not_a_count_raises_showing_the_value(
+    limit: JsonValue, shown: str
+) -> None:
+    with pytest.raises(YcOutputError) as caught:
         _ = parse_quota_limits(quota(limit))
+
+    assert "quota limits" in str(caught.value)
+    assert shown in str(caught.value)
+
+
+def test_quota_without_an_id_raises() -> None:
+    document: JsonValue = {"quota_limits": [{"limit": 32, "usage": 3}]}
+
+    with pytest.raises(YcOutputError, match="without a string quota_id"):
+        _ = parse_quota_limits(document)
+
+
+def test_quota_limits_ignore_fields_the_schema_does_not_declare() -> None:
+    document: JsonValue = {
+        "quota_limits": [
+            {"quota_id": "a", "limit": 1, "usage": 0, "unit": "count"},
+            {"quota_id": "b", "limit": "2", "usage": "1", "tags": [1, None]},
+        ],
+        "next_page_token": "",
+    }
+
+    assert parse_quota_limits(document) == {"a": Quota(1, 0), "b": Quota(2, 1)}
 
 
 def test_quota_document_without_limits_is_empty() -> None:
@@ -143,3 +175,248 @@ def test_parse_list_of_nothing_is_empty() -> None:
 def test_parse_list_of_something_else_raises() -> None:
     with pytest.raises(YcOutputError, match="zones in an unexpected shape"):
         _ = parse_list({"id": "ru-central1-a"}, parse_zone, "zones")
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        pytest.param(1, id="number"),
+        pytest.param("ru-central1-a", id="string"),
+        pytest.param(None, id="null"),
+        pytest.param(["ru-central1-a"], id="list"),
+    ],
+)
+def test_parse_list_with_an_item_that_is_not_an_object_raises(item: JsonValue) -> None:
+    items: JsonValue = [{"id": "ru-central1-b", "status": "UP"}, item]
+
+    with pytest.raises(YcOutputError, match="zone"):
+        _ = parse_list(items, parse_zone, "zones")
+
+
+def test_parse_list_reads_every_item_in_order() -> None:
+    items: JsonValue = [
+        {"id": "ru-central1-b", "status": "UP"},
+        {"id": "ru-central1-a", "status": "UP"},
+    ]
+
+    zones = parse_list(items, parse_zone, "zones")
+
+    assert [zone.zone_id for zone in zones] == ["ru-central1-b", "ru-central1-a"]
+
+
+def test_a_zone_with_a_status_this_tool_does_not_list_is_read_as_it_is() -> None:
+    document: JsonValue = {
+        "id": "ru-central1-z",
+        "status": "SOMETHING_ADDED_LATER",
+        "region_id": "ru-central1",
+        "labels": {"a": "b"},
+    }
+
+    assert parse_zone(document) == Zone("ru-central1-z", "SOMETHING_ADDED_LATER")
+
+
+def test_an_instance_with_unknown_fields_and_status_is_read_as_it_is() -> None:
+    document: JsonValue = {
+        "id": "fhm1",
+        "name": "yc-vpn",
+        "zone_id": "ru-central1-a",
+        "status": "SOMETHING_ADDED_LATER",
+        "platform_id": "standard-v3",
+        "resources": {"memory": "1073741824", "cores": "2"},
+        "boot_disk": None,
+        "secondary_disks": [{"disk_id": "x"}],
+        "network_interfaces": [
+            {
+                "index": "0",
+                "primary_v4_address": {
+                    "address": "10.128.0.5",
+                    "one_to_one_nat": {"address": "203.0.113.7", "ip_version": "IPV4"},
+                    "dns_records": [{"fqdn": "a."}],
+                },
+            }
+        ],
+    }
+
+    assert parse_instance(document) == Instance(
+        instance_id="fhm1",
+        name="yc-vpn",
+        zone_id="ru-central1-a",
+        status="SOMETHING_ADDED_LATER",
+        nat_address="203.0.113.7",
+    )
+
+
+@pytest.mark.parametrize(
+    "interfaces",
+    [
+        pytest.param([{}], id="empty interface"),
+        pytest.param([{"primary_v4_address": {"address": "10.0.0.5"}}], id="no nat"),
+        pytest.param(
+            [{"primary_v4_address": {"one_to_one_nat": {"address": ""}}}], id="blank"
+        ),
+        pytest.param(
+            [
+                {"primary_v4_address": {"address": "10.0.0.5"}},
+                {"primary_v4_address": {"one_to_one_nat": {"address": "203.0.113.9"}}},
+            ],
+            id="only the second has one",
+        ),
+        pytest.param(None, id="null"),
+    ],
+)
+def test_an_instance_whose_first_interface_has_no_nat_address_has_none(
+    interfaces: JsonValue,
+) -> None:
+    document: JsonValue = {
+        "id": "fhm1",
+        "name": "yc-vpn",
+        "zone_id": "ru-central1-a",
+        "status": "RUNNING",
+        "network_interfaces": interfaces,
+    }
+
+    assert parse_instance(document).nat_address is None
+
+
+type Labelled = Instance | Address | Disk
+
+
+def labelled(labels: JsonValue) -> JsonValue:
+    return {
+        "id": "x1",
+        "name": "yc-vpn",
+        "zone_id": "ru-central1-a",
+        "status": "RUNNING",
+        "labels": labels,
+    }
+
+
+LABELLED_PARSERS = pytest.mark.parametrize(
+    "parse",
+    [parse_instance, parse_address, parse_disk],
+    ids=["instance", "address", "disk"],
+)
+
+
+@LABELLED_PARSERS
+@pytest.mark.parametrize(
+    "labels",
+    [
+        pytest.param({"managed-by": 1}, id="number"),
+        pytest.param({"managed-by": True}, id="boolean"),
+        pytest.param({"managed-by": ["yc-vpn"]}, id="list"),
+        pytest.param({"managed-by": {"by": "yc-vpn"}}, id="object"),
+        pytest.param(["managed-by"], id="labels a list"),
+    ],
+)
+def test_labels_that_are_not_strings_are_rejected(
+    parse: Callable[[JsonValue], Labelled], labels: JsonValue
+) -> None:
+    with pytest.raises(YcOutputError, match="schema rejects"):
+        _ = parse(labelled(labels))
+
+
+@LABELLED_PARSERS
+@pytest.mark.parametrize("labels", [None, {}], ids=["null", "empty"])
+def test_labels_that_are_null_or_empty_read_as_no_labels(
+    parse: Callable[[JsonValue], Labelled], labels: JsonValue
+) -> None:
+    assert parse(labelled(labels)).labels == {}
+
+
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        pytest.param(5, id="number"),
+        pytest.param(True, id="boolean"),
+        pytest.param(["a"], id="list"),
+        pytest.param({"a": "b"}, id="object"),
+    ],
+)
+def test_an_id_that_is_not_a_string_is_a_yc_output_error(
+    identifier: JsonValue,
+) -> None:
+    document: JsonValue = {
+        "id": identifier,
+        "name": "yc-vpn",
+        "zone_id": "ru-central1-a",
+        "status": "RUNNING",
+    }
+
+    with pytest.raises(YcOutputError, match="instance"):
+        _ = parse_instance(document)
+
+
+type Parsed = Zone | Instance | Address | Disk | Network | Subnet
+
+
+@pytest.mark.parametrize(
+    "parse",
+    [
+        parse_zone,
+        parse_instance,
+        parse_address,
+        parse_disk,
+        parse_network,
+        parse_subnet,
+    ],
+    ids=["zone", "instance", "address", "disk", "network", "subnet"],
+)
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param([], id="array"),
+        pytest.param("RUNNING", id="string"),
+        pytest.param(7, id="number"),
+        pytest.param(None, id="null"),
+    ],
+)
+def test_something_that_is_not_an_object_is_a_yc_output_error(
+    parse: Callable[[JsonValue], Parsed], document: JsonValue
+) -> None:
+    with pytest.raises(YcOutputError):
+        _ = parse(document)
+
+
+def test_a_folder_reads_its_cloud_id_and_ignores_the_rest() -> None:
+    document: JsonValue = {
+        "id": "b1g1",
+        "cloud_id": "b1c1",
+        "name": "default",
+        "labels": {"a": "b"},
+        "status": "ACTIVE",
+    }
+
+    assert parse_folder_cloud_id(document) == "b1c1"
+
+
+def test_a_folder_without_a_cloud_id_raises() -> None:
+    with pytest.raises(YcOutputError, match="without a string cloud_id"):
+        _ = parse_folder_cloud_id({"id": "b1g1"})
+
+
+def test_an_address_and_a_disk_ignore_the_fields_they_do_not_declare() -> None:
+    address: JsonValue = {
+        "id": "e9b1",
+        "name": "yc-vpn",
+        "reserved": True,
+        "type": "EXTERNAL",
+        "ip_version": "IPV4",
+        "external_ipv4_address": {
+            "address": "203.0.113.7",
+            "zone_id": "ru-central1-d",
+            "requirements": {"ddos_protection_provider": "x"},
+        },
+    }
+    disk: JsonValue = {
+        "id": "fhd1",
+        "name": "yc-vpn",
+        "size": "10737418240",
+        "status": "READY",
+        "labels": {"managed-by": "yc-vpn"},
+    }
+
+    assert parse_address(address) == Address(
+        "e9b1", "yc-vpn", "203.0.113.7", "ru-central1-d"
+    )
+    assert parse_disk(disk) == Disk("fhd1", "yc-vpn", {"managed-by": "yc-vpn"})

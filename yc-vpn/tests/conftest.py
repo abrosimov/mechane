@@ -1,8 +1,8 @@
 """Fixtures that keep every test away from the real home directory and tools.
 
-HOME and PATH point into the test's temporary directory for every test, so a
-config, a secret store or the yc runner that a test does not replace finds
-nothing real to read, run or change.
+HOME and PATH point into the test's temporary directory for every test, and
+XDG_CONFIG_HOME is unset, so a config, a secret store or the yc runner that a
+test does not replace finds nothing real to read, run or change.
 """
 
 from collections.abc import Callable
@@ -18,6 +18,7 @@ def home_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     for name in _OPENBAO_VARIABLES:
         monkeypatch.delenv(f"BAO_{name}", raising=False)
         monkeypatch.delenv(f"VAULT_{name}", raising=False)
