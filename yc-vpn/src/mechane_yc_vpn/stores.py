@@ -7,7 +7,6 @@ HTTPS request body.
 """
 
 import http.client
-import json
 import os
 import re
 import shutil
@@ -23,7 +22,7 @@ from google.protobuf.json_format import ParseError
 
 from mechane.yc_vpn.openbao.v1 import kv_pb2
 from mechane_yc_vpn.errors import YcVpnError
-from mechane_yc_vpn.messages import parse_object, to_json
+from mechane_yc_vpn.messages import InvalidJsonError, load_json, parse_object, to_json
 from mechane_yc_vpn.yc import JsonValue
 
 type StoreKind = Literal["keychain", "openbao", "keyring"]
@@ -344,9 +343,8 @@ def parse_openbao_secret(document: JsonValue) -> str:
 def _openbao_errors(body: str) -> str:
     excerpt = body.strip()[:_ERROR_EXCERPT]
     try:
-        document: JsonValue = json.loads(body)
-        answer = parse_object(document, kv_pb2.ErrorResponse())
-    except (json.JSONDecodeError, ParseError):
+        answer = parse_object(load_json(body), kv_pb2.ErrorResponse())
+    except (InvalidJsonError, ParseError):
         return excerpt
     return "; ".join(answer.errors) or excerpt
 
@@ -369,8 +367,8 @@ class OpenBaoStore:
             return None
         self.__check(status, body, "read")
         try:
-            document: JsonValue = json.loads(body)
-        except json.JSONDecodeError as err:
+            document = load_json(body)
+        except InvalidJsonError as err:
             msg = f"OpenBao answered with invalid JSON: {err}"
             raise StoreError(msg) from err
         return parse_openbao_secret(document)

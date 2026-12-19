@@ -98,7 +98,7 @@ class ServerFailedError(YcVpnError):
     pass
 
 
-def store_flags(choice: StoreChoice) -> str:
+def _store_flags(choice: StoreChoice) -> str:
     if choice.kind == "openbao":
         return (
             f"--store openbao --openbao-mount {choice.openbao_mount} "
@@ -118,7 +118,7 @@ def resolve_store(
         msg = (
             f"the keys of this deployment are kept in {remembered.describe()}, "
             f"not in {requested.describe()}; move them there with "
-            f"`yc-vpn move-keys {store_flags(requested)}`, or run `yc-vpn up` "
+            f"`yc-vpn move-keys {_store_flags(requested)}`, or run `yc-vpn up` "
             "without --store"
         )
         raise YcVpnError(msg)
@@ -203,7 +203,7 @@ def move_keys(
         msg = (
             f"{err}; it still names {source.describe()}, which keeps the key, and "
             f"{target.describe()} holds a copy; run "
-            f"`yc-vpn move-keys {store_flags(target)}` again"
+            f"`yc-vpn move-keys {_store_flags(target)}` again"
         )
         raise YcVpnError(msg) from err
     say(f"{config_store.path} now names {target.describe()}")
@@ -593,7 +593,9 @@ class Deployment:
         if request.ssh_key_optional and not path.exists():
             self.__say(f"no SSH public key at {path}; the server gets no SSH user")
             return None
-        return load_ssh_public_key(path)
+        key = load_ssh_public_key(path)
+        cloud_init.check_ssh_public_key(key)
+        return key
 
     def __remove_leftovers(self) -> None:
         address = self.__cloud.address()

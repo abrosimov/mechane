@@ -226,8 +226,7 @@ and the cloud-init user data. The Python modules generated from it go to
 `gen/`, which is not committed. The build hook `hatch_build.py` regenerates
 them with `buf generate` on every build of the checkout, and `uv sync` and
 every `uv run` build it when `proto/`, `buf.yaml`, `buf.gen.yaml`,
-`hatch_build.py` or `pyproject.toml` has changed, so the checks above always
-see current code. If `gen/` is deleted by hand, bring it back with
-`uv sync --reinstall-package mechane-yc-vpn`. The generator versions are the
+`hatch_build.py` or `pyproject.toml` has changed or `gen/` is missing, so the
+checks above always see current code. The generator versions are the
 `generate` dependency group in `pyproject.toml`. An sdist carries `gen/`, so a
 wheel built from it needs neither generator.

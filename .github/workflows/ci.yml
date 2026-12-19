@@ -137,6 +137,14 @@ jobs:
       - name: Test
         run: uv run --locked pytest
 
+      # uv build makes the wheel from the sdist, as Homebrew does; both must carry
+      # the git-ignored gen/.
+      - name: Build and check the wheel
+        run: |
+          uv build
+          uv run --locked python -m zipfile -l dist/*.whl \
+            | grep -E '^mechane/yc_vpn/config/v1/config_pb2\.py[[:space:]]'
+
   # The check the baseline ruleset requires once the repository has the
   # topic ci-gated. Every other job belongs in needs; a job skipped on
   # purpose does not fail it.

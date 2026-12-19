@@ -3,13 +3,39 @@
 Every format this tool reads or writes uses the proto field names, so they are
 what is printed too. Unknown fields are ignored: yc and OpenBao answer with far
 more than the messages declare, and the config reader has always skipped keys
-it does not know.
+it does not know. A repeated key is refused, as the protobuf JSON parser does,
+because ``json.loads`` would silently keep its last value.
 """
+
+import json
+from collections.abc import Sequence
 
 from google.protobuf import json_format
 from google.protobuf.message import Message
 
 from mechane_yc_vpn.yc import JsonValue
+
+
+class InvalidJsonError(ValueError):
+    pass
+
+
+def load_json(text: str) -> JsonValue:
+    try:
+        document: JsonValue = json.loads(text, object_pairs_hook=_unique_keys)
+    except json.JSONDecodeError as err:
+        raise InvalidJsonError(str(err)) from err
+    return document
+
+
+def _unique_keys(pairs: Sequence[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+    fields: dict[str, JsonValue] = {}
+    for key, value in pairs:
+        if key in fields:
+            msg = f"the key {key!r} appears more than once in one object"
+            raise InvalidJsonError(msg)
+        fields[key] = value
+    return fields
 
 
 def parse_object[M: Message](value: JsonValue, message: M) -> M:

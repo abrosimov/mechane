@@ -10,7 +10,6 @@ Its version is read on its own first, so a file of another version is named as
 such even when the rest of it would not parse as version 1.
 """
 
-import json
 import os
 import shutil
 import tempfile
@@ -22,7 +21,7 @@ from google.protobuf.json_format import ParseError
 
 from mechane.yc_vpn.config.v1 import config_pb2
 from mechane_yc_vpn.errors import YcVpnError
-from mechane_yc_vpn.messages import parse_object, to_json
+from mechane_yc_vpn.messages import InvalidJsonError, load_json, parse_object, to_json
 from mechane_yc_vpn.settings import Settings
 from mechane_yc_vpn.stores import StoreChoice, parse_store_kind
 from mechane_yc_vpn.yc import JsonValue
@@ -158,8 +157,8 @@ class ConfigStore:
             msg = f"cannot read {path}: {err}"
             raise ConfigError(msg) from err
         try:
-            document: JsonValue = json.loads(text)
-        except json.JSONDecodeError as err:
+            document = load_json(text)
+        except InvalidJsonError as err:
             msg = f"{path} is not valid JSON: {err}"
             raise ConfigError(msg) from err
         try:

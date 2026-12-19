@@ -1,7 +1,6 @@
-# Run only by the build hook in hatch_build.py, which puts the build
-# environment first on PATH: its python carries the protoc that
-# build-system.requires pins in pyproject.toml, and that protoc version pins
-# both built-in generators.
+# Run only by hatch_build.py with the build environment first on PATH: its python
+# carries the protoc of grpcio-tools, pinned in the `generate` dependency group,
+# and that protoc pins both built-in generators.
 version: v2
 clean: true
 inputs:

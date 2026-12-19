@@ -189,6 +189,11 @@ def render_user_data(
     return user_data
 
 
+def check_ssh_public_key(ssh_public_key: str) -> None:
+    if _SUBSTITUTED in ssh_public_key:
+        raise UserDataError(_substitution_message(ssh_public_key))
+
+
 def _substitution_message(ssh_public_key: str | None) -> str:
     message = (
         f"the server's user data contains {_SUBSTITUTED!r}, which yc would replace "
@@ -223,7 +228,21 @@ def boot_report(serial_output: str, since: datetime | None) -> BootReport | None
 
 
 def boot_finished(serial_output: str, since: datetime | None) -> bool:
-    for line in _FINISHED.finditer(_current_boot(serial_output)):
+    """Tell whether the current boot finished at or after ``since`` without a report.
+
+    A report before the final line counts whatever its time, so a previous boot
+    whose report falls just outside the skew is not taken for an unreported one.
+    """
+    boot = _current_boot(serial_output)
+    first_report = next(
+        (
+            line.start()
+            for line in _REPORT.finditer(boot)
+            if _parse_report(line) is not None
+        ),
+        len(boot),
+    )
+    for line in _FINISHED.finditer(boot, endpos=first_report):
         try:
             at = parsedate_to_datetime(line["at"])
         except ValueError:

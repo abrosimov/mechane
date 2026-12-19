@@ -1,14 +1,4 @@
-"""Generates the protobuf modules into gen/ before every build of a source checkout.
-
-This hook is the one entry point of code generation: ``uv sync`` and every
-``uv run`` build the project in editable mode and so run it, and so do
-``uv build`` and any other PEP 517 frontend. The generator versions are the
-exact pins of the ``generate`` dependency group, installed into the isolated
-build environment, whose ``python`` carries the protoc that buf.gen.yaml runs.
-
-An sdist already carries gen/, so a wheel built from it (as Homebrew does)
-neither installs the generators nor runs them.
-"""
+"""Runs ``buf generate`` into gen/ before each build of a checkout, not of an sdist."""
 
 import os
 import subprocess

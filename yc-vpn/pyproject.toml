@@ -26,6 +26,9 @@ generate = [
 ]
 dev = [
     { include-group = "generate" },
+    # The build-system pin, so pyrefly checks hatch_build.py against the
+    # hatchling that runs it; change both together.
+    "hatchling==1.33.0",
     "pyrefly>=1.5.3",
     "pytest>=9.2.0",
     "ruff>=0.17.8",
@@ -33,14 +36,16 @@ dev = [
 ]
 
 [tool.uv]
-# The inputs of generation; a change to any of them rebuilds the editable
-# install, and with it gen/, on the next uv sync or uv run.
+# The inputs of generation and its output; a change to an input, or a deleted
+# gen/, rebuilds the editable install, and with it gen/, on the next uv sync or
+# uv run.
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "hatch_build.py" },
     { file = "buf.yaml" },
     { file = "buf.gen.yaml" },
     { file = "proto/**/*.proto" },
+    { dir = "gen" },
 ]
 
 [tool.hatch.build]
@@ -93,7 +98,7 @@ testpaths = ["tests"]
 addopts = "--strict-markers --import-mode=importlib"
 
 [tool.pyrefly]
-project-includes = ["src", "tests"]
+project-includes = ["src", "tests", "hatch_build.py"]
 search-path = ["src", "tests", "gen"]
 python-version = "3.13"
 preset = "all"
