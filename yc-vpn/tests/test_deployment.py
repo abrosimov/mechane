@@ -17,13 +17,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from pathlib import Path
-from typing import Literal
+from typing import Literal, override
 
 import pytest
 
 from mechane_yc_vpn.cloud import Cloud
 from mechane_yc_vpn.cloud_init import CLOCK_SKEW, UserDataError
-from mechane_yc_vpn.config import Config, ConfigStore
+from mechane_yc_vpn.config import Config, ConfigError, ConfigStore
 from mechane_yc_vpn.deployment import (
     Deployment,
     Environment,
@@ -33,11 +33,13 @@ from mechane_yc_vpn.deployment import (
     Timing,
     UpRequest,
     load_client_config,
+    move_keys,
     resolve_store,
+    store_flags,
 )
 from mechane_yc_vpn.errors import YcVpnError
 from mechane_yc_vpn.settings import Settings, SettingsOverrides
-from mechane_yc_vpn.stores import SecretStore, StoreChoice
+from mechane_yc_vpn.stores import SecretStore, StoreChoice, StoreError
 from mechane_yc_vpn.wireguard import derive_keys
 from mechane_yc_vpn.yc import JsonValue, YcError, YcFailure
 from mechane_yc_vpn.zones import DEFAULT_ZONES
@@ -546,8 +548,46 @@ def test_resolve_store_refuses_to_move_the_keys_to_another_openbao_path() -> Non
     remembered = StoreChoice("openbao", openbao_path="yc-vpn")
     requested = StoreChoice("openbao", openbao_path="other")
 
-    with pytest.raises(YcVpnError, match="Run `yc-vpn destroy`"):
+    with pytest.raises(YcVpnError) as caught:
         _ = resolve_store(remembered, requested)
+
+    assert str(caught.value) == (
+        "the keys of this deployment are kept in OpenBao KV v2 at secret/yc-vpn, "
+        "not in OpenBao KV v2 at secret/other; move them there with "
+        "`yc-vpn move-keys --store openbao --openbao-mount secret "
+        "--openbao-path other`, or run `yc-vpn up` without --store"
+    )
+
+
+def test_resolve_store_points_at_the_flags_of_another_openbao_mount() -> None:
+    remembered = StoreChoice("openbao")
+    requested = StoreChoice("openbao", openbao_mount="kv")
+
+    with pytest.raises(YcVpnError, match="--openbao-mount kv --openbao-path yc-vpn"):
+        _ = resolve_store(remembered, requested)
+
+
+@pytest.mark.parametrize(
+    ("remembered", "requested"),
+    [
+        (
+            StoreChoice("openbao", openbao_mount="secret"),
+            StoreChoice("openbao", "secret/"),
+        ),
+        (StoreChoice("openbao", openbao_path="yc-vpn/"), StoreChoice("openbao")),
+        (StoreChoice("openbao", "/secret"), StoreChoice("openbao", "secret")),
+    ],
+    ids=["trailing slash on the mount", "trailing slash on the path", "leading slash"],
+)
+def test_resolve_store_treats_slash_variants_of_one_openbao_path_as_one_store(
+    remembered: StoreChoice, requested: StoreChoice
+) -> None:
+    assert resolve_store(remembered, requested) is remembered
+
+
+def test_resolve_store_names_the_flags_of_a_store_without_options() -> None:
+    with pytest.raises(YcVpnError, match="`yc-vpn move-keys --store keyring`, or run"):
+        _ = resolve_store(KEYCHAIN, KEYRING)
 
 
 def test_resolve_store_without_any_choice_asks_for_the_flag() -> None:
@@ -811,7 +851,10 @@ def test_up_with_an_instance_but_no_key_suggests_destroy(world: World) -> None:
 def test_up_with_another_store_than_remembered_calls_no_cloud(world: World) -> None:
     world.configs.save(Config(KEYCHAIN, Settings()))
 
-    with pytest.raises(YcVpnError, match="does not move them"):
+    with pytest.raises(
+        YcVpnError,
+        match=re.escape("move them there with `yc-vpn move-keys --store keyring`"),
+    ):
         _ = world.deployment.up(UpRequest(store=KEYRING))
 
     assert world.yc.calls == []
@@ -1256,3 +1299,548 @@ def test_the_user_data_sent_to_yc_has_no_dollar(
     [user_data] = world.yc.user_data
     assert ("users" in user_data_document(user_data)) is with_key
     assert "$" not in user_data
+
+
+OPENBAO = StoreChoice("openbao")
+OPENBAO_OTHER_PATH = StoreChoice("openbao", openbao_path="other")
+OTHER_MASTER = base64.b64encode(bytes(range(1, 33))).decode()
+MOVE_SETTINGS = Settings(port=51821, clients=5)
+MOVE_FLAGS = "--store openbao --openbao-mount secret --openbao-path yc-vpn"
+
+
+def store_name(choice: StoreChoice) -> str:
+    return "/".join(choice.location)
+
+
+@dataclass
+class MoveStore:
+    name: str
+    events: list[str]
+    secret: str | None = None
+    saved: list[str] = field(default_factory=list)
+    load_error: YcVpnError | None = None
+    save_error: YcVpnError | None = None
+    delete_error: YcVpnError | None = None
+    read_back: Callable[[str], str | None] | None = None
+
+    def load(self) -> str | None:
+        self.events.append(f"load {self.name}")
+        if self.load_error is not None:
+            raise self.load_error
+        if self.read_back is not None and self.saved:
+            return self.read_back(self.saved[-1])
+        return self.secret
+
+    def save(self, secret: str) -> None:
+        self.events.append(f"save {self.name}")
+        if self.save_error is not None:
+            raise self.save_error
+        self.saved.append(secret)
+        self.secret = secret
+
+    def delete(self) -> None:
+        self.events.append(f"delete {self.name}")
+        if self.delete_error is not None:
+            raise self.delete_error
+        self.secret = None
+
+
+class MoveConfigs(ConfigStore):
+    def __init__(self, directory: Path, events: list[str]) -> None:
+        super().__init__(directory)
+        self.__events = events
+        self.failure: ConfigError | None = None
+
+    @override
+    def save(self, config: Config) -> None:
+        self.__events.append("save config")
+        if self.failure is not None:
+            raise self.failure
+        super().save(config)
+
+
+@dataclass
+class MoveWorld:
+    configs: MoveConfigs
+    events: list[str]
+    said: list[str] = field(default_factory=list)
+    stores: dict[tuple[str, ...], MoveStore] = field(default_factory=dict)
+    opened: list[StoreChoice] = field(default_factory=list)
+
+    def store(self, choice: StoreChoice) -> MoveStore:
+        if choice.location not in self.stores:
+            self.stores[choice.location] = MoveStore(store_name(choice), self.events)
+        return self.stores[choice.location]
+
+    def open(self, choice: StoreChoice, /) -> SecretStore:
+        self.opened.append(choice)
+        return self.store(choice)
+
+    def move(self, target: StoreChoice) -> None:
+        move_keys(self.configs, self.open, target, self.said.append)
+
+    def named(self) -> StoreChoice:
+        config = self.configs.load()
+        assert config is not None
+        return config.store
+
+    def config_bytes(self) -> bytes:
+        return self.configs.path.read_bytes()
+
+
+@pytest.fixture
+def move_world(tmp_path: Path) -> Callable[[StoreChoice], MoveWorld]:
+    def build(source: StoreChoice) -> MoveWorld:
+        directory = tmp_path / "config" / "yc-vpn"
+        ConfigStore(directory).save(
+            Config(source, MOVE_SETTINGS, endpoint_ip=INSTANCE_IP)
+        )
+        events: list[str] = []
+        world = MoveWorld(MoveConfigs(directory, events), events)
+        world.store(source).secret = MASTER
+        return world
+
+    return build
+
+
+def assert_no_master_key(world: MoveWorld, *texts: str) -> None:
+    for key in (MASTER, OTHER_MASTER):
+        assert all(key not in line for line in world.said)
+        assert all(key not in text for text in texts)
+
+
+def assert_the_named_store_holds_the_key(world: MoveWorld) -> None:
+    assert world.store(world.named()).secret == MASTER
+
+
+def test_move_keys_without_a_config_says_to_run_up(
+    move_world: Callable[[StoreChoice], MoveWorld],
+) -> None:
+    world = move_world(KEYCHAIN)
+    world.configs.remove()
+
+    with pytest.raises(YcVpnError, match=re.escape("run `yc-vpn up`")):
+        world.move(OPENBAO)
+
+    assert world.opened == []
+    assert world.events == []
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        (KEYCHAIN, KEYCHAIN),
+        (KEYRING, KEYRING),
+        (OPENBAO, StoreChoice("openbao")),
+        (OPENBAO, StoreChoice("openbao", "secret/", "yc-vpn/")),
+        (StoreChoice("openbao", "secret/"), OPENBAO),
+        (StoreChoice("openbao", "/secret"), OPENBAO),
+    ],
+    ids=[
+        "keychain",
+        "keyring",
+        "openbao",
+        "slashes on the target",
+        "slash on the source mount",
+        "leading slash on the source mount",
+    ],
+)
+def test_move_keys_to_the_store_already_in_use_has_nothing_to_move(
+    move_world: Callable[[StoreChoice], MoveWorld],
+    source: StoreChoice,
+    target: StoreChoice,
+) -> None:
+    world = move_world(source)
+    before = world.config_bytes()
+
+    world.move(target)
+
+    assert len(world.said) == 1
+    assert "nothing to move" in world.said[0]
+    assert world.opened == []
+    assert world.events == []
+    assert world.config_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        (KEYCHAIN, OPENBAO),
+        (KEYCHAIN, KEYRING),
+        (KEYRING, KEYCHAIN),
+        (KEYRING, OPENBAO),
+        (OPENBAO, KEYCHAIN),
+        (OPENBAO, KEYRING),
+        (OPENBAO, OPENBAO_OTHER_PATH),
+        (StoreChoice("openbao", "secret/"), OPENBAO_OTHER_PATH),
+    ],
+    ids=[
+        "keychain to openbao",
+        "keychain to keyring",
+        "keyring to keychain",
+        "keyring to openbao",
+        "openbao to keychain",
+        "openbao to keyring",
+        "openbao to another path",
+        "openbao with a slash to another path",
+    ],
+)
+def test_move_keys_copies_reads_back_switches_the_config_then_deletes_the_old_copy(
+    move_world: Callable[[StoreChoice], MoveWorld],
+    source: StoreChoice,
+    target: StoreChoice,
+) -> None:
+    world = move_world(source)
+    old, new = store_name(source), store_name(target)
+
+    world.move(target)
+
+    assert world.events == [
+        f"load {old}",
+        f"load {new}",
+        f"save {new}",
+        f"load {new}",
+        "save config",
+        f"delete {old}",
+    ]
+    assert world.store(target).secret == MASTER
+    assert world.store(source).secret is None
+    assert world.configs.load() == Config(
+        target, MOVE_SETTINGS, endpoint_ip=INSTANCE_IP
+    )
+    assert any(source.describe() in line for line in world.said)
+    assert any(target.describe() in line for line in world.said)
+    assert_no_master_key(world)
+
+
+def test_move_keys_twice_in_a_row_finds_nothing_to_move_the_second_time(
+    move_world: Callable[[StoreChoice], MoveWorld],
+) -> None:
+    world = move_world(KEYCHAIN)
+    world.move(OPENBAO)
+    world.events.clear()
+
+    world.move(OPENBAO)
+
+    assert world.events == []
+    assert world.store(OPENBAO).secret == MASTER
+
+
+def test_move_keys_from_a_store_without_a_key_changes_nothing_and_names_the_config(
+    move_world: Callable[[StoreChoice], MoveWorld],
+) -> None:
+    world = move_world(KEYCHAIN)
+    world.store(KEYCHAIN).secret = None
+    before = world.config_bytes()
+
+    with pytest.raises(YcVpnError) as caught:
+        world.move(OPENBAO)
+
+    assert world.events == ["load keychain"]
+    assert world.opened == [KEYCHAIN]
+    assert world.config_bytes() == before
+    assert world.store(OPENBAO).saved == []
+    assert str(caught.value) == (
+        f"{KEYCHAIN.describe()} holds no yc-vpn master key, so there is nothing "
+        f"to move; {world.configs.path} still names it"
+    )
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "",
+        "not base64!",
+        base64.b64encode(bytes(range(16))).decode(),
+        base64.b64encode(bytes(range(33))).decode(),
+    ],
+    ids=["empty", "not base64", "16 bytes", "33 bytes"],
+)
+def test_move_keys_refuses_a_source_key_that_is_not_a_32_byte_key(
+    move_world: Callable[[StoreChoice], MoveWorld], stored: str
+) -> None:
+    world = move_world(KEYCHAIN)
+    world.store(KEYCHAIN).secret = stored
+    before = world.config_bytes()
+
+    with pytest.raises(YcVpnError, match="holds an unusable key") as caught:
+        world.move(OPENBAO)
+
+    assert world.events == ["load keychain"]
+    assert world.opened == [KEYCHAIN]
+    assert world.config_bytes() == before
+    assert world.store(OPENBAO).saved == []
+    assert world.said == []
+    assert not stored or stored not in str(caught.value)
+
+
+def test_move_keys_never_overwrites_another_key_in_the_target(
+    move_world: Callable[[StoreChoice], MoveWorld],
+) -> None:
+    world = move_world(KEYCHAIN)
+    world.store(OPENBAO).secret = OTHER_MASTER
+    before = world.config_bytes()
+
+    with pytest.raises(YcVpnError, match="already holds another yc-vpn master key") as (
+        caught
+    ):
+        world.move(OPENBAO)
+
+    assert world.store(OPENBAO).saved == []
+    assert world.store(OPENBAO).secret == OTHER_MASTER
+    assert world.store(KEYCHAIN).secret == MASTER
+    assert world.config_bytes() == before
+    assert world.events == ["load keychain", "load openbao/secret/yc-vpn"]
+    assert OPENBAO.describe() in str(caught.value)
+    assert_no_master_key(world, str(caught.value))
+
+
+def reads_back_nothing(written: str) -> str | None:
+    _ = written
+    return None
+
+
+def reads_back_another_key(written: str) -> str | None:
+    _ = written
+    return OTHER_MASTER
+
+
+@pytest.mark.parametrize(
+    "read_back",
+    [reads_back_nothing, reads_back_another_key],
+    ids=["nothing", "another key"],
+)
+def test_move_keys_does_not_switch_when_the_target_returns_something_else(
+    move_world: Callable[[StoreChoice], MoveWorld],
+    read_back: Callable[[str], str | None],
+) -> None:
+    world = move_world(KEYCHAIN)
+    world.store(OPENBAO).read_back = read_back
+    before = world.config_bytes()
+
+    with pytest.raises(YcVpnError, match="did not return the master key") as caught:
+        world.move(OPENBAO)
+
+    assert world.config_bytes() == before
+    assert "save config" not in world.events
+    assert "delete keychain" not in world.events
+    assert world.store(KEYCHAIN).secret == MASTER
+    assert str(caught.value).endswith(f"{KEYCHAIN.describe()} still holds the key")
+    assert_no_master_key(world, str(caught.value))
+
+
+@pytest.mark.parametrize(
+    "step",
+    ["target load", "target save"],
+)
+def test_move_keys_with_a_failing_target_changes_neither_config_nor_source(
+    move_world: Callable[[StoreChoice], MoveWorld], step: str
+) -> None:
+    world = move_world(KEYCHAIN)
+    failure = StoreError("OpenBao is unreachable")
+    if step == "target load":
+        world.store(OPENBAO).load_error = failure
+    else:
+        world.store(OPENBAO).save_error = failure
+    before = world.config_bytes()
+
+    with pytest.raises(StoreError) as caught:
+        world.move(OPENBAO)
+
+    assert caught.value is failure
+    assert world.config_bytes() == before
+    assert "save config" not in world.events
+    assert "delete keychain" not in world.events
+    assert_the_named_store_holds_the_key(world)
+
+
+def test_move_keys_with_a_failing_source_changes_nothing(
+    move_world: Callable[[StoreChoice], MoveWorld],
+) -> None:
+    world = move_world(KEYCHAIN)
+    failure = StoreError("the keychain is locked")
+    world.store(KEYCHAIN).load_error = failure
+    before = world.config_bytes()
+
+    with pytest.raises(StoreError) as caught:
+        world.move(OPENBAO)
+
+    assert caught.value is failure
+    assert world.events == ["load keychain"]
+    assert world.config_bytes() == before
+
+
+def test_move_keys_whose_config_cannot_be_saved_keeps_the_source_and_says_to_rerun(
+    move_world: Callable[[StoreChoice], MoveWorld],
+) -> None:
+    world = move_world(KEYCHAIN)
+    failure = ConfigError("cannot write config.json: no space left on device")
+    world.configs.failure = failure
+    before = world.config_bytes()
+
+    with pytest.raises(YcVpnError) as caught:
+        world.move(OPENBAO)
+
+    assert caught.value.__cause__ is failure
+    assert str(caught.value) == (
+        f"{failure}; it still names {KEYCHAIN.describe()}, which keeps the key, "
+        f"and {OPENBAO.describe()} holds a copy; run "
+        f"`yc-vpn move-keys {MOVE_FLAGS}` again"
+    )
+    assert world.events[-1] == "save config"
+    assert world.store(KEYCHAIN).secret == MASTER
+    assert world.config_bytes() == before
+    assert_the_named_store_holds_the_key(world)
+    assert_no_master_key(world, str(caught.value))
+
+
+def test_move_keys_run_again_after_a_failed_config_save_completes_the_move(
+    move_world: Callable[[StoreChoice], MoveWorld],
+) -> None:
+    world = move_world(KEYCHAIN)
+    world.configs.failure = ConfigError("cannot write config.json: disk full")
+    with pytest.raises(YcVpnError):
+        world.move(OPENBAO)
+    world.configs.failure = None
+    world.events.clear()
+
+    world.move(OPENBAO)
+
+    assert world.events == [
+        "load keychain",
+        "load openbao/secret/yc-vpn",
+        "save config",
+        "delete keychain",
+    ]
+    assert world.named() == OPENBAO
+    assert world.store(OPENBAO).secret == MASTER
+    assert world.store(KEYCHAIN).secret is None
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        (KEYCHAIN, OPENBAO),
+        (KEYRING, OPENBAO),
+        (OPENBAO, KEYCHAIN),
+        (OPENBAO, KEYRING),
+        (OPENBAO, OPENBAO_OTHER_PATH),
+    ],
+    ids=[
+        "keychain to openbao",
+        "keyring to openbao",
+        "openbao to keychain",
+        "openbao to keyring",
+        "openbao to another path",
+    ],
+)
+def test_move_keys_to_a_target_with_the_same_key_writes_nothing_and_deletes_source(
+    move_world: Callable[[StoreChoice], MoveWorld],
+    source: StoreChoice,
+    target: StoreChoice,
+) -> None:
+    world = move_world(source)
+    world.store(target).secret = MASTER
+    old, new = store_name(source), store_name(target)
+
+    world.move(target)
+
+    assert world.store(target).saved == []
+    assert world.events == [
+        f"load {old}",
+        f"load {new}",
+        "save config",
+        f"delete {old}",
+    ]
+    assert world.named() == target
+    assert world.store(target).secret == MASTER
+    assert world.store(source).secret is None
+    assert any("already holds this master key" in line for line in world.said)
+    assert_no_master_key(world)
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [(KEYCHAIN, KEYRING), (KEYRING, KEYCHAIN)],
+    ids=["keychain to keyring", "keyring to keychain"],
+)
+def test_move_keys_between_keychain_and_keyring_keeps_the_old_copy_of_a_shared_key(
+    move_world: Callable[[StoreChoice], MoveWorld],
+    source: StoreChoice,
+    target: StoreChoice,
+) -> None:
+    world = move_world(source)
+    world.store(target).secret = MASTER
+    old, new = store_name(source), store_name(target)
+
+    world.move(target)
+
+    assert world.events == [f"load {old}", f"load {new}", "save config"]
+    assert world.named() == target
+    assert world.store(source).secret == MASTER
+    assert world.store(target).secret == MASTER
+    [kept] = [line for line in world.said if "kept the master key in" in line]
+    assert source.describe() in kept
+    assert target.describe() in kept
+    assert not any("deleted the master key" in line for line in world.said)
+    assert_no_master_key(world)
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [(KEYCHAIN, KEYRING), (KEYRING, KEYCHAIN)],
+    ids=["keychain to keyring", "keyring to keychain"],
+)
+def test_move_keys_between_keychain_and_keyring_deletes_the_source_after_a_real_copy(
+    move_world: Callable[[StoreChoice], MoveWorld],
+    source: StoreChoice,
+    target: StoreChoice,
+) -> None:
+    world = move_world(source)
+
+    world.move(target)
+
+    assert world.events[-1] == f"delete {store_name(source)}"
+    assert world.store(source).secret is None
+    assert world.store(target).secret == MASTER
+    assert not any("kept the master key in" in line for line in world.said)
+
+
+def test_move_keys_whose_old_copy_cannot_be_deleted_fails_after_the_switch(
+    move_world: Callable[[StoreChoice], MoveWorld],
+) -> None:
+    world = move_world(KEYCHAIN)
+    failure = StoreError("security exited with status 36")
+    world.store(KEYCHAIN).delete_error = failure
+
+    with pytest.raises(YcVpnError) as caught:
+        world.move(OPENBAO)
+
+    message = str(caught.value)
+    assert caught.value.__cause__ is failure
+    assert KEYCHAIN.describe() in message
+    assert OPENBAO.describe() in message
+    assert str(failure) in message
+    assert "delete it there by hand" in message
+    assert world.named() == OPENBAO
+    assert world.store(OPENBAO).secret == MASTER
+    assert_no_master_key(world, message)
+
+
+@pytest.mark.parametrize(
+    ("choice", "flags"),
+    [
+        (KEYCHAIN, "--store keychain"),
+        (KEYRING, "--store keyring"),
+        (OPENBAO, MOVE_FLAGS),
+        (
+            StoreChoice("openbao", "kv", "vpn/keys"),
+            "--store openbao --openbao-mount kv --openbao-path vpn/keys",
+        ),
+    ],
+    ids=["keychain", "keyring", "openbao defaults", "openbao custom"],
+)
+def test_store_flags_spell_the_options_that_select_the_store(
+    choice: StoreChoice, flags: str
+) -> None:
+    assert store_flags(choice) == flags

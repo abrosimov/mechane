@@ -1,8 +1,10 @@
-"""The command line: argument parsing, the store prompt, qr and destroy prompts.
+"""The command line: argument parsing, the store prompt, qr, move-keys and destroy.
 
 ``main`` runs with HOME and PATH in the test's temporary directory. Where a
 command reaches the cloud, a stand-in ``yc`` on PATH answers the folder lookup
 and ``Deployment`` is replaced by a double that records what it is asked.
+``move-keys`` runs against in-memory secret stores, so no keychain, keyring or
+OpenBao is touched.
 """
 
 import base64
@@ -26,7 +28,7 @@ from mechane_yc_vpn.deployment import (
 )
 from mechane_yc_vpn.resources import Instance
 from mechane_yc_vpn.settings import Settings
-from mechane_yc_vpn.stores import StoreChoice
+from mechane_yc_vpn.stores import StoreChoice, StoreError
 from mechane_yc_vpn.wireguard import client_config, derive_keys
 
 MASTER = base64.b64encode(bytes(range(32))).decode()
@@ -250,6 +252,204 @@ def test_zones_are_split_trimmed_and_deduplicated_in_order() -> None:
 def test_a_port_that_is_not_a_whole_number_is_a_usage_error(port: str) -> None:
     with pytest.raises(SystemExit) as caught:
         _ = cli.main(["up", "--port", port])
+
+    assert caught.value.code == 2
+
+
+@dataclass
+class MemoryStore:
+    secrets: dict[tuple[str, ...], str]
+    location: tuple[str, ...]
+
+    def load(self) -> str | None:
+        return self.secrets.get(self.location)
+
+    def save(self, secret: str) -> None:
+        self.secrets[self.location] = secret
+
+    def delete(self) -> None:
+        _ = self.secrets.pop(self.location, None)
+
+
+@dataclass
+class MemorySecrets:
+    secrets: dict[tuple[str, ...], str] = field(default_factory=dict)
+    opened: list[StoreChoice] = field(default_factory=list)
+
+    def open(self, choice: StoreChoice, /) -> MemoryStore:
+        self.opened.append(choice)
+        return MemoryStore(self.secrets, choice.location)
+
+
+@pytest.fixture
+def memory_secrets(monkeypatch: pytest.MonkeyPatch) -> MemorySecrets:
+    memory = MemorySecrets()
+    monkeypatch.setattr(cli, "open_store", memory.open)
+    return memory
+
+
+@pytest.fixture
+def yc_calls(install: Callable[[str, str], Path], tmp_path: Path) -> Path:
+    marker = tmp_path / "yc-was-called"
+    _ = install("yc", f'echo "$*" >> "{marker}"\necho b1gfolder\n')
+    return marker
+
+
+def remembered_config() -> ConfigStore:
+    configs = ConfigStore(default_config_directory())
+    configs.save(Config(StoreChoice("keychain"), Settings(), endpoint_ip="203.0.113.7"))
+    return configs
+
+
+def test_move_keys_switches_the_store_without_calling_yc(
+    memory_secrets: MemorySecrets,
+    install: Callable[[str, str], Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    marker = tmp_path / "yc-was-called"
+    _ = install("yc", f'touch "{marker}"\nexit 1\n')
+    configs = remembered_config()
+    memory_secrets.secrets[("keychain",)] = MASTER
+
+    assert cli.main(["move-keys", "--store", "keyring"]) == 0
+
+    loaded = configs.load()
+    assert loaded is not None
+    assert loaded.store == StoreChoice("keyring")
+    assert loaded.endpoint_ip == "203.0.113.7"
+    assert memory_secrets.secrets == {("keyring",): MASTER}
+    assert not marker.exists()
+    captured = capsys.readouterr()
+    assert MASTER not in captured.out + captured.err
+    assert captured.err == ""
+
+
+def test_move_keys_takes_the_openbao_mount_and_path(
+    memory_secrets: MemorySecrets,
+) -> None:
+    configs = remembered_config()
+    memory_secrets.secrets[("keychain",)] = MASTER
+
+    exit_code = cli.main(
+        [
+            "move-keys",
+            "--store",
+            "openbao",
+            "--openbao-mount",
+            "kv",
+            "--openbao-path",
+            "vpn/keys",
+        ]
+    )
+
+    assert exit_code == 0
+    loaded = configs.load()
+    assert loaded is not None
+    assert loaded.store == StoreChoice("openbao", "kv", "vpn/keys")
+    assert memory_secrets.secrets == {("openbao", "kv", "vpn/keys"): MASTER}
+
+
+def test_move_keys_without_a_store_is_a_usage_error(
+    memory_secrets: MemorySecrets, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configs = remembered_config()
+    before = configs.path.read_bytes()
+
+    with pytest.raises(SystemExit) as caught:
+        _ = cli.main(["move-keys"])
+
+    assert caught.value.code == 2
+    assert "--store" in capsys.readouterr().err
+    assert memory_secrets.opened == []
+    assert configs.path.read_bytes() == before
+
+
+def test_move_keys_with_openbao_options_for_another_store_fails_before_any_store(
+    memory_secrets: MemorySecrets, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configs = remembered_config()
+    before = configs.path.read_bytes()
+
+    assert cli.main(["move-keys", "--store", "keyring", "--openbao-path", "x"]) == 1
+
+    assert capsys.readouterr().err == (
+        "yc-vpn: error: --openbao-mount and --openbao-path need --store openbao\n"
+    )
+    assert memory_secrets.opened == []
+    assert configs.path.read_bytes() == before
+
+
+def test_move_keys_without_a_deployment_says_to_run_up_and_looks_for_no_yc(
+    memory_secrets: MemorySecrets,
+    yc_calls: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(["move-keys", "--store", "keyring"]) == 1
+
+    error = capsys.readouterr().err
+    assert error.startswith("yc-vpn: error: no deployment is configured in ")
+    assert error.endswith("run `yc-vpn up`\n")
+    assert memory_secrets.opened == []
+    assert not yc_calls.exists()
+
+
+def test_move_keys_to_the_store_in_use_reports_it_and_exits_cleanly(
+    memory_secrets: MemorySecrets, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ = remembered_config()
+
+    assert cli.main(["move-keys", "--store", "keychain"]) == 0
+
+    assert "nothing to move" in capsys.readouterr().out
+    assert memory_secrets.opened == []
+
+
+def test_move_keys_failing_after_the_switch_exits_with_the_error(
+    memory_secrets: MemorySecrets,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configs = remembered_config()
+    memory_secrets.secrets[("keychain",)] = MASTER
+
+    def refuse_delete(self: MemoryStore) -> None:
+        if self.location == ("keychain",):
+            msg = "security exited with status 36"
+            raise StoreError(msg)
+
+    monkeypatch.setattr(MemoryStore, "delete", refuse_delete)
+
+    assert cli.main(["move-keys", "--store", "keyring"]) == 1
+
+    error = capsys.readouterr().err
+    assert error.startswith("yc-vpn: error: the keys are now kept in the keyring CLI")
+    assert "security exited with status 36" in error
+    assert MASTER not in error
+    loaded = configs.load()
+    assert loaded is not None
+    assert loaded.store == StoreChoice("keyring")
+
+
+def test_up_with_another_store_than_remembered_points_at_move_keys(
+    memory_secrets: MemorySecrets,
+    yc_calls: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _ = remembered_config()
+
+    assert cli.main(["up", "--store", "keyring"]) == 1
+
+    error = capsys.readouterr().err
+    assert "`yc-vpn move-keys --store keyring`" in error
+    assert memory_secrets.opened == []
+    assert yc_calls.read_text(encoding="utf-8") == "config get folder-id\n"
+
+
+@pytest.mark.parametrize("command", ["move-keys", "up"])
+def test_a_command_with_an_unknown_store_is_a_usage_error(command: str) -> None:
+    with pytest.raises(SystemExit) as caught:
+        _ = cli.main([command, "--store", "vault"])
 
     assert caught.value.code == 2
 

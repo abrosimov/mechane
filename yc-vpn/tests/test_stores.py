@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from cryptography import x509
@@ -714,6 +715,58 @@ def test_openbao_error_body_is_stripped_and_cut_to_200_characters(
         _ = bao_store(bao, pki, home_dir).load()
 
     assert str(caught.value).endswith(f"HTTP 502: {'x' * 200}")
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (StoreChoice("openbao"), StoreChoice("openbao", "secret/", "yc-vpn/")),
+        (StoreChoice("openbao", "/secret"), StoreChoice("openbao", "secret")),
+        (
+            StoreChoice("openbao", openbao_path="a/b/"),
+            StoreChoice("openbao", openbao_path="a/b"),
+        ),
+    ],
+    ids=["trailing slashes", "leading slash", "nested path"],
+)
+def test_store_choices_that_differ_only_in_slashes_share_a_location(
+    first: StoreChoice, second: StoreChoice
+) -> None:
+    assert first != second
+    assert first.location == second.location
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (StoreChoice("openbao"), StoreChoice("openbao", "kv")),
+        (StoreChoice("openbao"), StoreChoice("openbao", openbao_path="other")),
+        (
+            StoreChoice("openbao", openbao_path="a/b"),
+            StoreChoice("openbao", openbao_path="a"),
+        ),
+        (StoreChoice("keychain"), StoreChoice("keyring")),
+        (StoreChoice("keychain"), StoreChoice("openbao")),
+    ],
+    ids=[
+        "mount",
+        "path",
+        "path prefix",
+        "keychain and keyring",
+        "keychain and openbao",
+    ],
+)
+def test_store_choices_in_different_places_have_different_locations(
+    first: StoreChoice, second: StoreChoice
+) -> None:
+    assert first.location != second.location
+
+
+@pytest.mark.parametrize("kind", ["keychain", "keyring"])
+def test_the_location_of_a_store_without_options_ignores_the_openbao_fields(
+    kind: Literal["keychain", "keyring"],
+) -> None:
+    assert StoreChoice(kind, openbao_mount="kv", openbao_path="x").location == (kind,)
 
 
 def test_openbao_save_escapes_a_key_that_is_not_plain_base64(
