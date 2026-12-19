@@ -100,19 +100,32 @@ def test_server_config_has_one_peer_per_client_at_its_address() -> None:
     ]
 
 
-def test_server_config_masquerades_out_of_the_default_route_device() -> None:
+@pytest.mark.parametrize(
+    ("prefix", "network"),
+    [("192.168.55", "192.168.55.0/24"), ("10.9.8", "10.9.8.0/24")],
+)
+def test_server_config_masquerades_the_tunnel_network_with_only_iptables(
+    prefix: str, network: str
+) -> None:
     keys = derive_keys(MASTER, 1)
 
     text = server_config(
-        Settings(clients=1), keys.server_private_key, keys.client_public_keys()
+        Settings(clients=1, network_prefix=prefix),
+        keys.server_private_key,
+        keys.client_public_keys(),
     )
 
     interface = sections(text)[0][1]
     for hook, action in (("PostUp", "-A"), ("PostDown", "-D")):
-        assert f"iptables -t nat {action} POSTROUTING -o" in interface[hook]
-        assert "ip -4 route show default" in interface[hook]
-        assert interface[hook].endswith("-j MASQUERADE")
-    assert "eth0" not in text
+        assert interface[hook].endswith(
+            f"iptables -t nat {action} POSTROUTING -s {network} ! -o %i -j MASQUERADE"
+        )
+        commands = interface[hook].split("; ")
+        assert [command.split()[0] for command in commands] == ["iptables"] * 3
+        assert f"iptables {action} FORWARD -i %i -j ACCEPT" in commands
+        assert f"iptables {action} FORWARD -o %i -j ACCEPT" in commands
+        assert not {"sed", "head"} & set(interface[hook].replace(";", " ").split())
+    assert "$" not in text
 
 
 def test_client_config_sends_everything_to_the_endpoint() -> None:

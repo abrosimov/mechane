@@ -1,12 +1,20 @@
 """The server's cloud-init user data and the boot report read from its console."""
 
+import base64
 import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from mechane_yc_vpn.cloud_init import BootReport, boot_report, render_user_data
+from mechane_yc_vpn.cloud_init import (
+    CLOCK_SKEW,
+    BootReport,
+    UserDataError,
+    boot_finished,
+    boot_report,
+    render_user_data,
+)
 from mechane_yc_vpn.yc import JsonValue
 
 HEADER = "#cloud-config\n"
@@ -76,6 +84,11 @@ def files(document: Mapping[str, JsonValue]) -> dict[str, Mapping[str, JsonValue
     }
 
 
+def content(entry: Mapping[str, JsonValue]) -> str:
+    assert entry["encoding"] == "b64"
+    return base64.b64decode(text(entry["content"]), validate=True).decode()
+
+
 def runcmd(document: Mapping[str, JsonValue]) -> list[list[JsonValue]]:
     return [list(items(command)) for command in items(document["runcmd"])]
 
@@ -90,7 +103,7 @@ def test_no_idle_timeout_installs_no_idle_power_off() -> None:
 def test_an_idle_timeout_installs_the_script_with_its_limit_and_the_timer() -> None:
     document = render(idle=2700)
 
-    assert "\nlimit=2700\n" in text(files(document)[IDLE_SCRIPT]["content"])
+    assert "\nlimit=2700\n" in content(files(document)[IDLE_SCRIPT])
     assert ENABLE_IDLE_TIMER in runcmd(document)
 
 
@@ -103,7 +116,7 @@ def test_runcmd_reports_readiness_last_after_wireguard_is_up(idle: int) -> None:
 
 
 def test_the_ready_unit_wants_wireguard_without_requiring_it() -> None:
-    unit = text(files(render())[READY_UNIT]["content"]).splitlines()
+    unit = content(files(render())[READY_UNIT]).splitlines()
 
     assert "Wants=wg-quick@wg0.service" in unit
     assert "After=wg-quick@wg0.service" in unit
@@ -118,8 +131,8 @@ def test_user_data_installs_wireguard_with_forwarding_and_a_private_config() -> 
     assert "final_message" not in document
     assert "wireguard" in items(document["packages"])
     assert len(sysctl) == 1
-    assert "net.ipv4.ip_forward = 1" in text(written[sysctl[0]]["content"])
-    assert written["/etc/wireguard/wg0.conf"]["content"] == WIREGUARD_CONFIG
+    assert "net.ipv4.ip_forward = 1" in content(written[sysctl[0]])
+    assert content(written["/etc/wireguard/wg0.conf"]) == WIREGUARD_CONFIG
     assert written["/etc/wireguard/wg0.conf"]["permissions"] == "0600"
 
 
@@ -163,6 +176,7 @@ def test_the_packages_are_updated_and_installed() -> None:
         pytest.param("PrivateKey = yes\nAddress: no\n\ttabbed\r\n", id="yaml words"),
         pytest.param("# comment\n- item\n: colon\n", id="yaml indicators"),
         pytest.param("caf\u00e9 \u2603 \u2028 end", id="non-ascii"),
+        pytest.param("PostUp = echo $HOME ${X:-y} $(id)\n", id="dollars"),
     ],
 )
 def test_file_content_survives_the_document_unchanged(wireguard_config: str) -> None:
@@ -175,7 +189,8 @@ def test_file_content_survives_the_document_unchanged(wireguard_config: str) -> 
     document: JsonValue = json.loads(user_data.removeprefix(HEADER))
 
     written = files(mapping(document))
-    assert written["/etc/wireguard/wg0.conf"]["content"] == wireguard_config
+    assert content(written["/etc/wireguard/wg0.conf"]) == wireguard_config
+    assert "$" not in user_data
 
 
 def test_every_file_mode_is_a_string_that_keeps_its_leading_zero() -> None:
@@ -186,6 +201,57 @@ def test_every_file_mode_is_a_string_that_keeps_its_leading_zero() -> None:
     assert set(modes.values()) == {"0644", "0600", "0755"}
     assert modes["/etc/wireguard/wg0.conf"] == "0600"
     assert modes[IDLE_SCRIPT] == "0755"
+
+
+@pytest.mark.parametrize("idle", [0, 2700])
+def test_every_file_is_base64_encoded_and_decodes_to_its_text(idle: int) -> None:
+    written = files(render(idle=idle))
+
+    assert written
+    for entry in written.values():
+        assert entry["encoding"] == "b64"
+        assert base64.b64decode(text(entry["content"]), validate=True)
+
+
+def test_the_scripts_keep_their_dollars_once_decoded() -> None:
+    written = files(render(idle=2700))
+
+    ready_script = content(written["/usr/local/sbin/yc-vpn-ready"])
+    assert "now=$(date +%s)" in ready_script
+    assert "${state:-unknown}" in ready_script
+    assert '"$line"' in ready_script
+    assert '[ "$uptime" -ge "$limit" ]' in content(written[IDLE_SCRIPT])
+
+
+@pytest.mark.parametrize("idle", [0, 2700])
+@pytest.mark.parametrize("ssh_key", [None, SSH_KEY], ids=["no key", "key"])
+def test_the_rendered_user_data_has_no_dollar_for_yc_to_replace(
+    idle: int, ssh_key: str | None
+) -> None:
+    user_data = render_user_data(
+        wireguard_config=WIREGUARD_CONFIG,
+        ssh_public_key=ssh_key,
+        idle_timeout_seconds=idle,
+    )
+
+    assert "$" not in user_data
+
+
+@pytest.mark.parametrize(
+    "ssh_key",
+    [
+        pytest.param(f"{SSH_KEY.removesuffix('user@laptop')}me$HOME", id="variable"),
+        pytest.param(f"{SSH_KEY.removesuffix('user@laptop')}${{X}}", id="braces"),
+        pytest.param(f"{SSH_KEY.removesuffix('user@laptop')}price$", id="trailing"),
+    ],
+)
+def test_an_ssh_key_with_a_dollar_is_refused_naming_the_key(ssh_key: str) -> None:
+    with pytest.raises(UserDataError, match="SSH public key"):
+        _ = render_user_data(
+            wireguard_config=WIREGUARD_CONFIG,
+            ssh_public_key=ssh_key,
+            idle_timeout_seconds=0,
+        )
 
 
 def ready(at: datetime) -> str:
@@ -254,3 +320,101 @@ def test_a_report_with_an_absurd_time_is_skipped() -> None:
     output = BANNER + ready(AT) + "yc-vpn ready at 99999999999999999999\n"
 
     assert boot_report(output, None) == BootReport(ready=True, at=AT)
+
+
+FINISHED_AT = datetime(2026, 12, 19, 18, 36, 2, tzinfo=UTC)
+CONSOLE_PREFIX = "[   40.649749] cloud-init[677]: "
+FINISHED_DATE = "Sat, 19 Dec 2026 18:36:02 +0000"
+
+
+def finished(date: str = FINISHED_DATE, *, prefix: str = CONSOLE_PREFIX) -> str:
+    return (
+        f"{prefix}Cloud-init v. 26.2-0ubuntu1~26.04.2 finished at {date}. "
+        "Datasource DataSourceEc2.  Up 40.64 seconds\n"
+    )
+
+
+@pytest.mark.parametrize("prefix", [CONSOLE_PREFIX, ""], ids=["prefixed", "bare"])
+def test_the_final_cloud_init_line_of_the_boot_is_a_finished_boot(prefix: str) -> None:
+    assert boot_finished(BANNER + finished(prefix=prefix), None)
+
+
+def test_the_final_cloud_init_line_without_a_banner_is_a_finished_boot() -> None:
+    assert boot_finished(finished(), None)
+
+
+def test_a_boot_without_the_final_cloud_init_line_is_not_finished() -> None:
+    output = BANNER + "[   12.000000] cloud-init[677]: Cloud-init v. 26.2 running\n"
+
+    assert not boot_finished(output, None)
+    assert not boot_finished("", None)
+
+
+def test_the_final_line_of_an_earlier_boot_is_ignored() -> None:
+    assert not boot_finished(finished() + BANNER, None)
+
+
+def test_only_the_last_boot_counts_when_an_earlier_one_also_finished() -> None:
+    assert not boot_finished(BANNER + finished() + BANNER + "booting\n", None)
+    assert boot_finished(BANNER + "booting\n" + BANNER + finished(), None)
+
+
+@pytest.mark.parametrize(
+    ("offset", "expected"),
+    [
+        pytest.param(CLOCK_SKEW, True, id="at the skew"),
+        pytest.param(CLOCK_SKEW + timedelta(seconds=1), False, id="beyond the skew"),
+    ],
+)
+def test_a_final_line_older_than_since_by_more_than_the_skew_is_ignored(
+    offset: timedelta, *, expected: bool
+) -> None:
+    assert boot_finished(BANNER + finished(), FINISHED_AT + offset) is expected
+
+
+def test_a_final_line_after_since_is_a_finished_boot() -> None:
+    assert boot_finished(BANNER + finished(), FINISHED_AT - timedelta(minutes=5))
+
+
+def test_a_stale_final_line_does_not_hide_a_fresh_one_of_the_same_boot() -> None:
+    stale = finished("Sat, 19 Dec 2026 16:00:00 +0000")
+
+    assert boot_finished(BANNER + stale + finished(), FINISHED_AT)
+
+
+@pytest.mark.parametrize(
+    ("date", "since", "expected"),
+    [
+        pytest.param("Sat, 19 Dec 2026 18:36:02 -0000", FINISHED_AT, True, id="-0000"),
+        pytest.param(
+            "Sat, 19 Dec 2026 18:36:02 -0000",
+            FINISHED_AT + timedelta(seconds=61),
+            False,
+            id="-0000 too old",
+        ),
+        pytest.param("Sat, 19 Dec 2026 21:36:02 +0300", FINISHED_AT, True, id="+0300"),
+        pytest.param(
+            "Sat, 19 Dec 2026 21:36:02 +0300",
+            FINISHED_AT + timedelta(seconds=61),
+            False,
+            id="+0300 too old",
+        ),
+    ],
+)
+def test_the_final_line_is_dated_in_utc_whatever_offset_it_is_written_in(
+    date: str, since: datetime, *, expected: bool
+) -> None:
+    assert boot_finished(BANNER + finished(date), since) is expected
+
+
+@pytest.mark.parametrize(
+    "date",
+    [
+        "not a date",
+        "Sat, 32 Dec 2026 18:36:02 +0000",
+        "Sat, 19 Dec 2026 25:61:02 +0000",
+    ],
+)
+def test_a_final_line_with_an_unparsable_date_is_not_a_finished_boot(date: str) -> None:
+    assert not boot_finished(BANNER + finished(date), None)
+    assert not boot_finished(BANNER + finished(date), FINISHED_AT)

@@ -15,12 +15,14 @@ import stat
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from pathlib import Path
 from typing import Literal
 
 import pytest
 
 from mechane_yc_vpn.cloud import Cloud
+from mechane_yc_vpn.cloud_init import CLOCK_SKEW, UserDataError
 from mechane_yc_vpn.config import Config, ConfigStore
 from mechane_yc_vpn.deployment import (
     Deployment,
@@ -50,6 +52,7 @@ KEYRING = StoreChoice("keyring")
 NETWORK_ID = "enp-default"
 INSTANCE_IP = "203.0.113.10"
 MUTATING_VERBS = frozenset({"create", "start", "stop", "delete", "add-labels"})
+SERIAL_VERB = ("compute", "instance", "get-serial-port-output")
 
 type Boot = Literal["ready", "failed", "banner only", "nothing"]
 
@@ -193,6 +196,7 @@ class FakeYc:
             )
         ]
         self.serial: dict[str, str] = {}
+        self.serial_polls: list[str] = []
         self.boot: Boot = "ready"
         self.auto_delete_disk = True
         self.user_data: list[str] = []
@@ -242,6 +246,9 @@ class FakeYc:
     def mutations(self) -> list[tuple[str, ...]]:
         return [call for call in self.calls if call[2] in MUTATING_VERBS]
 
+    def serial_polled(self) -> int:
+        return sum(call[:3] == SERIAL_VERB for call in self.calls)
+
     def instance(self) -> FakeInstance:
         [instance] = self.instances
         return instance
@@ -277,6 +284,11 @@ class FakeYc:
         return next(item for item in items if key(item) == wanted)
 
     def __serial(self, args: Sequence[str]) -> str:
+        if self.serial_polls:
+            scripted = self.serial_polls[0]
+            if len(self.serial_polls) > 1:
+                del self.serial_polls[0]
+            return scripted
         return self.serial.get(option(args, "--id"), "")
 
     def __start(self, args: Sequence[str]) -> str:
@@ -475,6 +487,53 @@ def user_data_document(user_data: str) -> Mapping[str, JsonValue]:
             pytest.fail("the user data is not a JSON object")
 
 
+def json_object(value: JsonValue) -> Mapping[str, JsonValue]:
+    match value:
+        case {**fields}:
+            return fields
+        case _:
+            pytest.fail(f"expected a JSON object, got {value!r}")
+
+
+def json_array(value: JsonValue) -> Sequence[JsonValue]:
+    match value:
+        case [*elements]:
+            return elements
+        case _:
+            pytest.fail(f"expected a JSON array, got {value!r}")
+
+
+def json_string(value: JsonValue) -> str:
+    match value:
+        case str(content):
+            return content
+        case _:
+            pytest.fail(f"expected a JSON string, got {value!r}")
+
+
+def written_file(user_data: str, path: str) -> str:
+    for entry in json_array(user_data_document(user_data)["write_files"]):
+        fields = json_object(entry)
+        if json_string(fields["path"]) == path:
+            assert fields["encoding"] == "b64"
+            return base64.b64decode(
+                json_string(fields["content"]), validate=True
+            ).decode()
+    pytest.fail(f"the user data writes no file {path}")
+
+
+def finished_line(at: datetime) -> str:
+    return (
+        f"[   40.649749] cloud-init[677]: Cloud-init v. 26.2-0ubuntu1~26.04.2 "
+        f"finished at {format_datetime(at)}. Datasource DataSourceEc2.  "
+        "Up 40.64 seconds\n"
+    )
+
+
+def failed_line(at: datetime) -> str:
+    return f"yc-vpn failed at {int(at.timestamp())}: {FAILURE_REASON}\n"
+
+
 def test_resolve_store_takes_the_requested_store_when_none_is_remembered() -> None:
     assert resolve_store(None, KEYCHAIN) == KEYCHAIN
 
@@ -580,6 +639,108 @@ def test_up_whose_server_reports_failure_raises_its_reason(world: World) -> None
         _ = world.deployment.up(UpRequest())
 
 
+def test_up_stops_waiting_after_a_finished_boot_without_a_report_on_two_polls(
+    world: World,
+) -> None:
+    world.yc.boot = "nothing"
+    world.yc.serial_polls = [BANNER + finished_line(START + timedelta(seconds=40))]
+
+    with pytest.raises(ServerFailedError, match="finished booting without reporting"):
+        _ = world.deployment.up(UpRequest(store=KEYCHAIN))
+
+    assert world.yc.serial_polled() == 2
+    assert world.clock.sleeps == [Timing().ready_poll]
+    assert world.clock.monotonic() < Timing().ready_timeout
+
+
+def test_up_does_not_stop_on_the_first_poll_that_shows_a_finished_boot(
+    world: World,
+) -> None:
+    world.yc.boot = "nothing"
+    finished = BANNER + finished_line(START + timedelta(seconds=40))
+    world.yc.serial_polls = [BANNER, finished]
+
+    with pytest.raises(ServerFailedError, match="finished booting without reporting"):
+        _ = world.deployment.up(UpRequest(store=KEYCHAIN))
+
+    assert world.yc.serial_polled() == 3
+
+
+def test_up_accepts_a_report_that_arrives_one_poll_after_the_finished_line(
+    world: World,
+) -> None:
+    world.yc.boot = "nothing"
+    finished = BANNER + finished_line(START + timedelta(seconds=40))
+    world.yc.serial_polls = [
+        finished,
+        finished + ready_line(START + timedelta(seconds=41)),
+    ]
+
+    result = world.deployment.up(UpRequest(store=KEYCHAIN))
+
+    assert world.yc.serial_polled() == 2
+    assert "WireGuard is up" in world.said
+    assert result.endpoint.endswith(":43517")
+
+
+@pytest.mark.parametrize(
+    "polls",
+    [
+        pytest.param(["finished and failed"], id="one poll"),
+        pytest.param(["finished", "finished and failed"], id="report one poll later"),
+    ],
+)
+def test_a_failed_report_beats_a_finished_boot(world: World, polls: list[str]) -> None:
+    at = START + timedelta(seconds=40)
+    outputs = {
+        "finished": BANNER + finished_line(at),
+        "finished and failed": BANNER + finished_line(at) + failed_line(at),
+    }
+    world.yc.boot = "nothing"
+    world.yc.serial_polls = [outputs[poll] for poll in polls]
+
+    with pytest.raises(ServerFailedError) as caught:
+        _ = world.deployment.up(UpRequest(store=KEYCHAIN))
+
+    assert f"the server booted but WireGuard is not up: {FAILURE_REASON}" in str(
+        caught.value
+    )
+    assert "finished booting" not in str(caught.value)
+    assert world.yc.serial_polled() == len(polls)
+
+
+@pytest.mark.parametrize(
+    "age",
+    [timedelta(hours=1), CLOCK_SKEW + timedelta(seconds=1)],
+    ids=["an hour", "beyond the skew"],
+)
+def test_a_wake_ignores_the_finished_line_of_the_previous_boot(
+    world: World, age: timedelta
+) -> None:
+    instance = deploy_existing(world, "STOPPED")
+    world.yc.serial[instance.instance_id] = BANNER + finished_line(START - age)
+    world.yc.boot = "nothing"
+
+    with pytest.raises(YcVpnError, match="did not report") as caught:
+        _ = world.deployment.up(UpRequest())
+
+    assert type(caught.value) is YcVpnError
+    assert world.clock.monotonic() >= Timing().ready_timeout
+
+
+def test_a_wake_whose_new_boot_finishes_without_a_report_fails_early(
+    world: World,
+) -> None:
+    _ = deploy_existing(world, "STOPPED")
+    world.yc.boot = "nothing"
+    world.yc.serial_polls = [BANNER + finished_line(START + timedelta(seconds=30))]
+
+    with pytest.raises(ServerFailedError, match="finished booting without reporting"):
+        _ = world.deployment.up(UpRequest())
+
+    assert world.yc.serial_polled() == 2
+
+
 def test_up_without_a_deployment_stores_one_new_key_and_remembers_it(
     world: World,
 ) -> None:
@@ -606,7 +767,10 @@ def test_user_data_carries_the_server_key_derived_from_the_stored_key(
 
     [master_key] = world.stores.saved
     [user_data] = world.yc.user_data
-    assert derive_keys(master_key, 3).server_private_key in user_data
+    server_key = derive_keys(master_key, 3).server_private_key
+    assert f"PrivateKey = {server_key}\n" in written_file(
+        user_data, "/etc/wireguard/wg0.conf"
+    )
 
 
 def test_up_reuses_the_key_of_a_remembered_deployment(world: World) -> None:
@@ -617,7 +781,10 @@ def test_up_reuses_the_key_of_a_remembered_deployment(world: World) -> None:
 
     [user_data] = world.yc.user_data
     assert world.stores.saved == []
-    assert derive_keys(MASTER, 2).server_private_key in user_data
+    server_key = derive_keys(MASTER, 2).server_private_key
+    assert f"PrivateKey = {server_key}\n" in written_file(
+        user_data, "/etc/wireguard/wg0.conf"
+    )
 
 
 def test_up_with_an_instance_but_no_settings_suggests_destroy(world: World) -> None:
@@ -1049,3 +1216,43 @@ def test_an_ssh_key_file_of_two_lines_raises(world: World, tmp_path: Path) -> No
         _ = world.deployment.up(UpRequest(store=KEYCHAIN, ssh_key=key))
 
     assert world.yc.mutations() == []
+
+
+def test_an_ssh_key_with_a_dollar_stops_up_before_anything_is_created(
+    world: World, tmp_path: Path
+) -> None:
+    key = tmp_path / "id_ed25519.pub"
+    _ = key.write_text(
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyOnly me$HOME@laptop\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(UserDataError, match="SSH public key"):
+        _ = world.deployment.up(UpRequest(store=KEYCHAIN, ssh_key=key))
+
+    assert world.yc.mutations() == []
+    assert world.yc.instances == []
+    assert world.yc.addresses == []
+    assert [subnet.subnet_id for subnet in world.yc.subnets] == [
+        f"subnet-{zone}" for zone in DEFAULT_ZONES
+    ]
+    assert world.yc.user_data == []
+
+
+@pytest.mark.parametrize("with_key", [False, True], ids=["no key", "key"])
+def test_the_user_data_sent_to_yc_has_no_dollar(
+    world: World, tmp_path: Path, *, with_key: bool
+) -> None:
+    key = tmp_path / "id_ed25519.pub"
+    _ = key.write_text(
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyOnly user@laptop\n",
+        encoding="utf-8",
+    )
+
+    _ = world.deployment.up(
+        UpRequest(store=KEYCHAIN, ssh_key=key if with_key else None)
+    )
+
+    [user_data] = world.yc.user_data
+    assert ("users" in user_data_document(user_data)) is with_key
+    assert "$" not in user_data
