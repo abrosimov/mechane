@@ -1,0 +1,167 @@
+# yc-vpn
+
+`yc-vpn` keeps a personal WireGuard VPN on one small Yandex Cloud VM that
+sleeps between uses. `yc-vpn up` creates the VM the first time and only starts
+it afterwards; the VM powers itself off once nobody has used it for a while
+(2 hours by default). The client configs keep working across sleeps because the
+VM keeps the same static IP and the same keys.
+
+## What it creates
+
+| Resource | Name | Details |
+|---|---|---|
+| Instance | `yc-vpn` | preemptible, `standard-v3`, 2 cores at 20 %, 1 GB RAM, Ubuntu 26.04 LTS (`ubuntu-2604-lts` from `standard-images`) |
+| Boot disk | `yc-vpn` | `network-hdd`, 10 GB (the image's minimum), deleted with the instance |
+| Static IP | `yc-vpn` | the instance's public address |
+| Subnet | `yc-vpn-<zone>` | only when the chosen zone has no subnet in the network `default`; a free `/24` from `10.128.0.0/9` |
+
+Every resource carries the label `managed-by=yc-vpn`. The tool never touches a
+resource of the same name without that label; it stops and says so instead.
+
+The server is configured entirely by cloud-init user data passed at creation:
+the `wireguard` package, IPv4 forwarding, `wg0` with NAT out of whichever
+interface carries the default route, a systemd timer that powers the VM off
+when it has been up for the idle timeout and no peer has completed a handshake
+for as long, and the unit `yc-vpn-ready.service`. That unit runs on every boot
+after `wg-quick@wg0` and writes `yc-vpn ready at <time>` to the serial console
+when WireGuard is active, or `yc-vpn failed at <time>: <reason>` when it is
+not. `up` waits for that line from the current boot and reports a failure with
+its reason. Nothing connects to the server over SSH.
+
+## Cost model
+
+- **Running:** the instance at the preemptible rate, the disk and the static
+  IP.
+- **Stopped** (after the idle power-off, `yc-vpn stop`, or a preemption):
+  only the disk and the static IP. A preemptible instance is stopped by the
+  cloud at least once every 24 hours and may be stopped earlier; `up` starts
+  it again.
+- **Destroyed:** nothing. Subnets created by the tool are left in place.
+
+## Install
+
+Needs [uv](https://docs.astral.sh/uv/).
+
+```
+uv tool install "git+https://github.com/abrosimov/mechane#subdirectory=yc-vpn"
+```
+
+## Prerequisites
+
+- The [Yandex Cloud CLI](https://yandex.cloud/en/docs/cli/quickstart) `yc` on
+  `PATH`, logged in, with a `folder-id` configured (`yc init` does both).
+- In that folder, permission to create instances, disks, subnets and static
+  addresses, and the network `default`.
+- One of the secret stores below.
+
+## Usage
+
+```
+yc-vpn up [--store keychain|openbao|keyring] [--openbao-mount M] [--openbao-path P]
+          [--zones Z1,Z2,...] [--port N] [--network-prefix A.B.C] [--clients N]
+          [--dns IP] [--idle-timeout DURATION] [--qr N] [--ssh-key PATH]
+yc-vpn status
+yc-vpn stop
+yc-vpn qr N [--text]
+yc-vpn destroy [--yes]
+```
+
+- `up` starts the instance when it is stopped and waits until the server
+  reports, for the current boot, that WireGuard is up; when the instance is
+  already running it still waits for that report. When no instance exists it
+  creates everything first. `--qr N` prints the first N client configs as QR
+  codes for phones.
+- `status` shows the instance state and zone, the static IP, the settings and
+  where the keys are kept.
+- `stop` stops the instance now instead of waiting for the idle power-off.
+- `qr N` prints client N's config as a QR code; `qr N --text` prints the
+  WireGuard config itself, for example `yc-vpn qr 2 --text > yc-vpn-2.conf`.
+  It reads the remembered settings and the key store only and never calls the
+  cloud. Client configs are never written to disk by `yc-vpn`; a file you
+  redirect them into holds a private key, so keep it private.
+- `destroy` lists what it will delete (instance, disk, static IP, the master
+  key in its store and `~/.config/yc-vpn`), asks for confirmation unless
+  `--yes` is given, and deletes them.
+
+### Settings
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--port` | `43517` | UDP port WireGuard listens on |
+| `--network-prefix` | `192.168.55` | first three octets of the tunnel network; the server is `.1`, client N is `.N+1` |
+| `--clients` | `3` | number of client configs, 1 to 253 |
+| `--dns` | `77.88.8.8` | DNS server written into the client configs (Yandex DNS, so answers that depend on the client's location match Russia) |
+| `--idle-timeout` | `2h` | power the VM off after this long without a client handshake (and at least this long after boot), such as `45m` or `1h30m`; at least `5m`, or `0` to never power off |
+
+The settings are fixed when the instance is created. `up` with different
+settings on an existing deployment refuses and tells you to run `destroy`
+first.
+
+### Secret stores
+
+All private keys are derived from one random master key, which lives in a
+secret store you choose on the first `up`, with `--store` or, when `up` runs
+in a terminal, at a prompt. The choice is remembered; a later `--store` that
+differs from it is refused, because `yc-vpn` does not move keys between
+stores (`destroy` and `up` again to switch). The master key is never passed
+on a command line.
+
+| Store | Prerequisites | Where the key is |
+|---|---|---|
+| `keychain` | macOS | the login keychain, a generic password with service `yc-vpn` and account `master-key`, written through `security` |
+| `openbao` | `BAO_ADDR` (an `https://` address) and, for a private CA, `BAO_CACERT`; a token in `BAO_TOKEN` or the file `bao login` writes (`~/.vault-token`, or `BAO_TOKEN_PATH`); the `VAULT_` names work as well | KV v2, field `master_key` at mount `secret`, path `yc-vpn`, or `--openbao-mount` and `--openbao-path`; TLS is verified against `BAO_CACERT` or the system's trust store |
+| `keyring` | the [keyring](https://pypi.org/project/keyring/) CLI on `PATH` (`uv tool install keyring`), with whatever backend you configured for it | service `yc-vpn`, user `master-key` |
+
+```
+yc-vpn up --store keychain
+BAO_ADDR=https://bao.example.org BAO_CACERT=~/ca.pem yc-vpn up --store openbao --openbao-path vpn/yc
+yc-vpn up --store keyring
+```
+
+The OpenBao token needs `create`, `update` and `read` on
+`<mount>/data/<path>`, and `delete` on `<mount>/metadata/<path>` for
+`destroy`.
+
+### Zones
+
+`up` tries `ru-central1-a`, `ru-central1-d`, `ru-central1-e` and
+`ru-central1-b` in that order; `--zones` replaces the list. Before creating
+anything it skips a zone that is not `UP` or whose quotas are too small for
+the VM (cores, memory, HDD space, instance and disk counts, static addresses,
+and a subnet when one is needed). When the quota service cannot be read it
+tries every zone. A zone that still refuses the VM while it is being created
+is cleaned up (everything that attempt created is deleted) and the next zone
+is tried. Each skipped or refused zone is printed with its reason, and when no
+zone works `up` fails with a summary of all of them.
+
+### Files
+
+`~/.config/yc-vpn/config.json` (directory `0700`, file `0600`) holds no
+secret: the store choice and its mount and path, the settings, and the static
+IP the client configs point to.
+
+Client configs route all IPv4 and IPv6 traffic through the tunnel. The
+server's private key reaches the VM in its instance metadata, as part of the
+cloud-init user data.
+
+### Debugging over SSH
+
+When `~/.ssh/id_ed25519.pub` exists (or the key given with `--ssh-key`), the
+VM is created with a user `yc-user` that accepts it and may use `sudo`. The
+key is part of the user data, so it only applies when the instance is created.
+The serial port output is available with
+`yc compute instance get-serial-port-output yc-vpn`.
+
+## Build and test
+
+```
+uv run --directory yc-vpn ruff format --check
+uv run --directory yc-vpn ruff check
+uv run --directory yc-vpn pyrefly check
+uv run --directory yc-vpn pytest
+uv build --directory yc-vpn
+```
+
+The commands run from the repository root; inside `yc-vpn/`, drop
+`--directory yc-vpn`. Ruff runs every rule except the few listed in
+`pyproject.toml`, and pyrefly runs with every check enabled.

@@ -1,0 +1,74 @@
+[project]
+name = "mechane-yc-vpn"
+version = "0.1.0"
+description = "A WireGuard VPN on one sleeping Yandex Cloud VM, created and woken on demand"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "cryptography==51.0.1",
+    "segno==1.6.6",
+]
+
+[project.scripts]
+yc-vpn = "mechane_yc_vpn.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.17,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pyrefly>=1.5.3",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]
+
+[tool.ruff]
+line-length = 88
+target-version = "py313"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+  # Repository policy: names and types are the documentation. Module
+  # docstrings, which carry the reasoning, stay required.
+  "D101", "D102", "D103", "D104", "D105", "D106", "D107",
+  # One of each mutually exclusive pydocstyle pair.
+  "D203", "D213",
+  # Both conflict with the formatter, which owns these decisions.
+  "COM812", "ISC001",
+  # This is a command-line program; stdout is its interface.
+  "T201",
+  # Every argv here is built from validated values and no shell is involved.
+  "S603",
+  # This repository carries no copyright headers in any language.
+  "CPY001",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# assert is how pytest states an expectation, and the numbers in an assertion
+# are the expectation rather than a magic constant.
+"tests/*.py" = ["S101", "PLR2004"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers --import-mode=importlib"
+
+[tool.pyrefly]
+project-includes = ["src", "tests"]
+search-path = ["src", "tests"]
+python-version = "3.13"
+preset = "all"
+check-unannotated-defs = true
+permissive-ignores = false
+strict-callable-subtyping = true
+strict-partial-subtyping = true
+spec-compliant-overloads = true
+
+[tool.pyrefly.errors]
+# Truthiness of a string or a sequence is the idiom this code is written in.
+implicit-bool = false
