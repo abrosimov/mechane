@@ -420,3 +420,140 @@ def test_an_address_and_a_disk_ignore_the_fields_they_do_not_declare() -> None:
         "e9b1", "yc-vpn", "203.0.113.7", "ru-central1-d"
     )
     assert parse_disk(disk) == Disk("fhd1", "yc-vpn", {"managed-by": "yc-vpn"})
+
+
+INTERNAL_ADDRESS_ID = "e9booc71404vqu2jgenl"
+YC_VPN_ADDRESS_ID = "e9bv2mn34km83svec702"
+
+
+def folder_addresses(*, with_ip: bool) -> JsonValue:
+    external: dict[str, JsonValue] = {"zone_id": "ru-central1-a", "requirements": {}}
+    if with_ip:
+        external["address"] = "203.0.113.7"
+    return [
+        {
+            "id": INTERNAL_ADDRESS_ID,
+            "created_at": "2026-12-19T18:34:57Z",
+            "internal_ipv4_address": {"subnet_id": "e9b9eiufj2qdterlncee"},
+            "used": True,
+            "type": "INTERNAL",
+            "ip_version": "IPV4",
+        },
+        {
+            "id": YC_VPN_ADDRESS_ID,
+            "created_at": "2026-12-19T18:34:44Z",
+            "name": "yc-vpn",
+            "labels": {"managed-by": "yc-vpn"},
+            "external_ipv4_address": external,
+            "reserved": True,
+            "used": True,
+            "type": "EXTERNAL",
+            "ip_version": "IPV4",
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("with_ip", "ip"),
+    [
+        pytest.param(True, "203.0.113.7", id="listing shows the ip"),
+        pytest.param(False, None, id="listing has no ip"),
+    ],
+)
+def test_a_folder_listing_of_addresses_reads_the_unnamed_internal_one_too(
+    *, with_ip: bool, ip: str | None
+) -> None:
+    internal, external = parse_list(
+        folder_addresses(with_ip=with_ip), parse_address, "addresses"
+    )
+
+    assert internal.address_id == INTERNAL_ADDRESS_ID
+    assert not internal.name
+    assert internal.ip is None
+    assert internal.zone_id is None
+    assert internal.labels == {}
+    assert external == Address(
+        YC_VPN_ADDRESS_ID, "yc-vpn", ip, "ru-central1-a", {"managed-by": "yc-vpn"}
+    )
+
+
+def test_an_instance_without_a_name_is_read_with_its_id() -> None:
+    document: JsonValue = {
+        "id": "fhm2",
+        "zone_id": "ru-central1-a",
+        "status": "RUNNING",
+    }
+
+    instance = parse_instance(document)
+
+    assert instance.instance_id == "fhm2"
+    assert not instance.name
+    assert instance.zone_id == "ru-central1-a"
+    assert instance.status == "RUNNING"
+
+
+def test_a_disk_without_a_name_is_read_with_its_id() -> None:
+    disk = parse_disk({"id": "fhd2", "size": "10737418240", "status": "READY"})
+
+    assert disk.disk_id == "fhd2"
+    assert not disk.name
+    assert disk.labels == {}
+
+
+def test_a_network_without_a_name_is_read_with_its_id() -> None:
+    network = parse_network({"id": "enp2"})
+
+    assert network.network_id == "enp2"
+    assert not network.name
+
+
+def test_a_subnet_without_a_name_is_read_with_its_id() -> None:
+    document: JsonValue = {
+        "id": "e2l2",
+        "zone_id": "ru-central1-a",
+        "network_id": "enp1",
+        "v4_cidr_blocks": ["10.128.0.0/24"],
+    }
+
+    subnet = parse_subnet(document)
+
+    assert subnet.subnet_id == "e2l2"
+    assert not subnet.name
+
+
+@pytest.mark.parametrize(
+    "parse",
+    [parse_instance, parse_address, parse_disk, parse_network, parse_subnet],
+    ids=["instance", "address", "disk", "network", "subnet"],
+)
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        pytest.param(None, id="id missing"),
+        pytest.param("", id="id empty"),
+    ],
+)
+def test_a_resource_without_an_id_is_rejected_whatever_else_it_has(
+    parse: Callable[[JsonValue], Parsed], identifier: str | None
+) -> None:
+    document: dict[str, JsonValue] = {
+        "name": "yc-vpn",
+        "zone_id": "ru-central1-a",
+        "status": "RUNNING",
+        "network_id": "enp1",
+    }
+    if identifier is not None:
+        document["id"] = identifier
+
+    with pytest.raises(YcOutputError, match="string id"):
+        _ = parse(document)
+
+
+def test_a_listing_with_one_address_without_an_id_is_rejected() -> None:
+    listing: JsonValue = [
+        {"id": INTERNAL_ADDRESS_ID, "type": "INTERNAL"},
+        {"name": "yc-vpn", "type": "EXTERNAL"},
+    ]
+
+    with pytest.raises(YcOutputError, match="string id"):
+        _ = parse_list(listing, parse_address, "addresses")

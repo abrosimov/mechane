@@ -38,6 +38,7 @@ from mechane_yc_vpn.deployment import (
 )
 from mechane_yc_vpn.errors import YcVpnError
 from mechane_yc_vpn.messages import JsonValue
+from mechane_yc_vpn.resources import Address, Disk, Network
 from mechane_yc_vpn.settings import Settings, SettingsOverrides
 from mechane_yc_vpn.stores import SecretStore, StoreChoice, StoreError
 from mechane_yc_vpn.wireguard import derive_keys
@@ -88,19 +89,22 @@ class FakeInstance:
     labels: dict[str, str] = field(default_factory=managed)
     nat_address: str | None = INSTANCE_IP
     next_statuses: list[str] = field(default_factory=list)
+    name: str | None = "yc-vpn"
 
     def document(self) -> JsonValue:
         address: dict[str, JsonValue] = {"address": "10.128.0.5"}
         if self.nat_address is not None:
             address["one_to_one_nat"] = {"address": self.nat_address}
-        return {
+        document: dict[str, JsonValue] = {
             "id": self.instance_id,
-            "name": "yc-vpn",
             "zone_id": self.zone_id,
             "status": self.status,
             "labels": dict(self.labels),
             "network_interfaces": [{"primary_v4_address": address}],
         }
+        if self.name is not None:
+            document["name"] = self.name
+        return document
 
 
 @dataclass
@@ -111,11 +115,28 @@ class FakeAddress:
     labels: dict[str, str] = field(default_factory=managed)
 
     def document(self) -> JsonValue:
+        external: dict[str, JsonValue] = {"zone_id": self.zone_id}
+        if self.ip:
+            external["address"] = self.ip
         return {
             "id": self.address_id,
             "name": "yc-vpn",
-            "external_ipv4_address": {"address": self.ip, "zone_id": self.zone_id},
+            "external_ipv4_address": external,
             "labels": dict(self.labels),
+        }
+
+
+@dataclass
+class FakeInternalAddress(FakeAddress):
+    @override
+    def document(self) -> JsonValue:
+        return {
+            "id": self.address_id,
+            "created_at": "2026-12-19T18:34:57Z",
+            "internal_ipv4_address": {"subnet_id": "e9b9eiufj2qdterlncee"},
+            "used": True,
+            "type": "INTERNAL",
+            "ip_version": "IPV4",
         }
 
 
@@ -123,9 +144,16 @@ class FakeAddress:
 class FakeDisk:
     disk_id: str
     labels: dict[str, str] = field(default_factory=managed)
+    name: str | None = "yc-vpn"
 
     def document(self) -> JsonValue:
-        return {"id": self.disk_id, "name": "yc-vpn", "labels": dict(self.labels)}
+        document: dict[str, JsonValue] = {
+            "id": self.disk_id,
+            "labels": dict(self.labels),
+        }
+        if self.name is not None:
+            document["name"] = self.name
+        return document
 
 
 @dataclass
@@ -134,15 +162,18 @@ class FakeSubnet:
     zone_id: str
     cidr: str
     name: str = ""
+    unnamed: bool = False
 
     def document(self) -> JsonValue:
-        return {
+        document: dict[str, JsonValue] = {
             "id": self.subnet_id,
-            "name": self.name or f"default-{self.zone_id}",
             "zone_id": self.zone_id,
             "network_id": NETWORK_ID,
             "v4_cidr_blocks": [self.cidr],
         }
+        if not self.unnamed:
+            document["name"] = self.name or f"default-{self.zone_id}"
+        return document
 
 
 @dataclass(frozen=True)
@@ -189,6 +220,7 @@ class FakeYc:
         self.instances: list[FakeInstance] = []
         self.addresses: list[FakeAddress] = []
         self.disks: list[FakeDisk] = []
+        self.unnamed_networks: list[JsonValue] = []
         self.subnets: list[FakeSubnet] = [
             FakeSubnet(f"subnet-{zone}", zone, cidr)
             for zone, cidr in zip(
@@ -229,7 +261,8 @@ class FakeYc:
             ],
             ("vpc", "address", "create"): self.__create_address,
             ("vpc", "network", "list"): lambda _: [
-                {"id": NETWORK_ID, "name": "default"}
+                *self.unnamed_networks,
+                {"id": NETWORK_ID, "name": "default"},
             ],
             ("vpc", "subnet", "list"): lambda _: [
                 subnet.document() for subnet in self.subnets
@@ -1217,6 +1250,121 @@ def test_destroy_leaves_an_unlabelled_address_or_disk_alone(
 
     assert str(caught.value) == foreign_message(kind)
     assert world.yc.mutations() == []
+
+
+INTERNAL_ADDRESS_ID = "e9booc71404vqu2jgenl"
+YC_VPN_ADDRESS_ID = "e9bv2mn34km83svec702"
+
+ADDRESS_SHAPES = [
+    pytest.param(INSTANCE_IP, id="listing shows the ip"),
+    pytest.param("", id="listing has no ip"),
+]
+
+
+def list_folder_addresses(yc: FakeYc, ip: str) -> None:
+    yc.addresses[:] = [
+        FakeInternalAddress(INTERNAL_ADDRESS_ID, "", ""),
+        FakeAddress(YC_VPN_ADDRESS_ID, ip, A),
+    ]
+
+
+@pytest.mark.parametrize("ip", ADDRESS_SHAPES)
+def test_cloud_finds_the_yc_vpn_address_beside_an_unnamed_internal_one(
+    world: World, ip: str
+) -> None:
+    list_folder_addresses(world.yc, ip)
+
+    found = Cloud(world.yc).address()
+
+    assert found == Address(YC_VPN_ADDRESS_ID, "yc-vpn", ip or None, A, managed())
+
+
+def test_cloud_finds_the_yc_vpn_instance_beside_an_unnamed_one(world: World) -> None:
+    world.yc.instances[:] = [
+        FakeInstance("instance-x", A, "RUNNING", labels={}, name=None),
+        FakeInstance("instance-old", D, "STOPPED"),
+    ]
+
+    found = Cloud(world.yc).instance()
+
+    assert found is not None
+    assert (found.instance_id, found.zone_id, found.status) == (
+        "instance-old",
+        D,
+        "STOPPED",
+    )
+
+
+def test_cloud_finds_the_yc_vpn_disk_beside_an_unnamed_one(world: World) -> None:
+    world.yc.disks[:] = [
+        FakeDisk("disk-x", labels={}, name=None),
+        FakeDisk("disk-old"),
+    ]
+
+    found = Cloud(world.yc).disk()
+
+    assert found == Disk("disk-old", "yc-vpn", managed())
+
+
+def test_cloud_finds_the_network_beside_an_unnamed_one(world: World) -> None:
+    world.yc.unnamed_networks.append({"id": "enp-x"})
+
+    found = Cloud(world.yc).network("default")
+
+    assert found == Network(NETWORK_ID, "default")
+
+
+def test_cloud_lists_the_subnets_of_a_network_including_an_unnamed_one(
+    world: World,
+) -> None:
+    world.yc.subnets.append(FakeSubnet("subnet-x", A, "10.140.0.0/24", unnamed=True))
+
+    subnets = Cloud(world.yc).subnets(NETWORK_ID)
+
+    assert {subnet.subnet_id for subnet in subnets} == {
+        "subnet-x",
+        *(f"subnet-{zone}" for zone in DEFAULT_ZONES),
+    }
+
+
+@pytest.mark.parametrize("ip", ADDRESS_SHAPES)
+def test_destroy_deletes_only_the_yc_vpn_address_of_a_folder_with_an_unnamed_one(
+    world: World, ip: str
+) -> None:
+    _ = deploy_existing(world, "RUNNING")
+    list_folder_addresses(world.yc, ip)
+
+    plan = world.deployment.destroy_plan()
+    world.deployment.destroy(plan)
+
+    assert plan.address is not None
+    assert plan.address.address_id == YC_VPN_ADDRESS_ID
+    address_changes = [
+        call for call in world.yc.mutations() if call[:2] == ("vpc", "address")
+    ]
+    assert address_changes == [("vpc", "address", "delete", "--id", YC_VPN_ADDRESS_ID)]
+    assert [address.address_id for address in world.yc.addresses] == [
+        INTERNAL_ADDRESS_ID
+    ]
+
+
+def test_destroy_leaves_an_unnamed_instance_and_disk_alone(world: World) -> None:
+    _ = deploy_existing(world, "RUNNING")
+    world.yc.auto_delete_disk = False
+    world.yc.instances.insert(
+        0, FakeInstance("instance-x", A, "RUNNING", labels={}, name=None)
+    )
+    world.yc.disks.insert(0, FakeDisk("disk-x", labels={}, name=None))
+
+    plan = world.deployment.destroy_plan()
+    world.deployment.destroy(plan)
+
+    assert plan.instance is not None
+    assert plan.instance.instance_id == "instance-old"
+    assert plan.disk is not None
+    assert plan.disk.disk_id == "disk-old"
+    assert [instance.instance_id for instance in world.yc.instances] == ["instance-x"]
+    assert [disk.disk_id for disk in world.yc.disks] == ["disk-x"]
 
 
 def test_instance_create_asks_for_the_small_preemptible_vm(world: World) -> None:
