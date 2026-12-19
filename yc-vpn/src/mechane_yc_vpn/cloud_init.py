@@ -2,7 +2,9 @@
 
 The document is JSON after the ``#cloud-config`` header: JSON is valid YAML,
 and the protobuf JSON printer of ``mechane.yc_vpn.cloudinit.v1.CloudConfig``
-quotes every value correctly without a YAML library.
+quotes every value correctly without a YAML library. yc replaces ``$NAME``
+and ``${...}`` in the user-data file it reads with environment variables, so
+every file is written base64-encoded and the document must contain no ``$``.
 
 cloud-init applies the files and commands once per instance. The unit
 ``yc-vpn-ready.service`` runs on every boot after ``wg-quick@wg0`` and writes
@@ -11,16 +13,24 @@ active, ``yc-vpn failed at <epoch>: <reason>`` when it is not. It only *wants*
 ``wg-quick@wg0`` rather than requiring it, so that it still runs, and reports,
 when WireGuard fails. On the first boot it is enabled and started by ``runcmd``
 after WireGuard, so it never reports before cloud-init has set WireGuard up.
+
+cloud-init prints its final message (``Cloud-init v. ... finished at ...``) on
+every boot from ``cloud-final.service``, which Ubuntu orders after
+``multi-user.target`` and so after the ready unit; a boot that printed it
+without a report will not report any more.
 """
 
+import base64
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Final
 
 from google.protobuf.struct_pb2 import ListValue
 
 from mechane.yc_vpn.cloudinit.v1 import cloud_config_pb2
+from mechane_yc_vpn.errors import YcVpnError
 from mechane_yc_vpn.messages import to_json
 
 SSH_USER: Final = "yc-user"
@@ -37,6 +47,13 @@ _REPORT: Final = re.compile(
     rf"|failed at (?P<failed>\d+): (?P<reason>[^\r\n]*))"
 )
 _KERNEL_BANNER: Final = re.compile(r"Linux version \d")
+_FINISHED: Final = re.compile(r"Cloud-init v\. \S+ finished at (?P<at>[^.\r\n]+)\.")
+_SUBSTITUTED: Final = "$"
+_FILE_ENCODING: Final = "b64"
+
+
+class UserDataError(YcVpnError):
+    pass
 
 
 def _idle_script(limit_seconds: int) -> str:
@@ -112,7 +129,11 @@ WantedBy=timers.target
 
 def _file(path: str, content: str, permissions: str) -> cloud_config_pb2.WriteFile:
     return cloud_config_pb2.WriteFile(
-        path=path, content=content, owner="root:root", permissions=permissions
+        path=path,
+        content=base64.b64encode(content.encode()).decode(),
+        owner="root:root",
+        permissions=permissions,
+        encoding=_FILE_ENCODING,
     )
 
 
@@ -162,7 +183,20 @@ def render_user_data(
         )
         # Set apart from the call, where ruff's S604 takes shell= for subprocess.
         user.shell = "/bin/bash"
-    return "#cloud-config\n" + to_json(document, indent=2) + "\n"
+    user_data = "#cloud-config\n" + to_json(document, indent=2) + "\n"
+    if _SUBSTITUTED in user_data:
+        raise UserDataError(_substitution_message(ssh_public_key))
+    return user_data
+
+
+def _substitution_message(ssh_public_key: str | None) -> str:
+    message = (
+        f"the server's user data contains {_SUBSTITUTED!r}, which yc would replace "
+        "with an environment variable"
+    )
+    if ssh_public_key is not None and _SUBSTITUTED in ssh_public_key:
+        return f"{message}; it comes from the SSH public key, so remove it from there"
+    return message
 
 
 @dataclass(frozen=True)
@@ -178,16 +212,35 @@ def boot_report(serial_output: str, since: datetime | None) -> BootReport | None
     The current boot is the output after the last kernel banner, so a report
     left by an earlier boot is ignored even when ``since`` is not known.
     """
-    banners = list(_KERNEL_BANNER.finditer(serial_output))
-    current = serial_output[banners[-1].end() :] if banners else serial_output
     latest: BootReport | None = None
-    for line in _REPORT.finditer(current):
+    for line in _REPORT.finditer(_current_boot(serial_output)):
         report = _parse_report(line)
         if report is None:
             continue
-        if since is None or report.at >= since - CLOCK_SKEW:
+        if _is_recent(report.at, since):
             latest = report
     return latest
+
+
+def boot_finished(serial_output: str, since: datetime | None) -> bool:
+    for line in _FINISHED.finditer(_current_boot(serial_output)):
+        try:
+            at = parsedate_to_datetime(line["at"])
+        except ValueError:
+            continue
+        # RFC 2822 writes UTC without a known local offset as -0000, which parses naive.
+        if _is_recent(at if at.tzinfo is not None else at.replace(tzinfo=UTC), since):
+            return True
+    return False
+
+
+def _current_boot(serial_output: str) -> str:
+    banners = list(_KERNEL_BANNER.finditer(serial_output))
+    return serial_output[banners[-1].end() :] if banners else serial_output
+
+
+def _is_recent(at: datetime, since: datetime | None) -> bool:
+    return since is None or at >= since - CLOCK_SKEW
 
 
 def _parse_report(line: re.Match[str]) -> BootReport | None:

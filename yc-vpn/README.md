@@ -19,14 +19,19 @@ Every resource carries the label `managed-by=yc-vpn`. The tool never touches a
 resource of the same name without that label; it stops and says so instead.
 
 The server is configured entirely by cloud-init user data passed at creation:
-the `wireguard` package, IPv4 forwarding, `wg0` with NAT out of whichever
-interface carries the default route, a systemd timer that powers the VM off
+the `wireguard` package, IPv4 forwarding, `wg0` with NAT for the tunnel
+network out of every other interface, a systemd timer that powers the VM off
 when it has been up for the idle timeout and no peer has completed a handshake
 for as long, and the unit `yc-vpn-ready.service`. That unit runs on every boot
 after `wg-quick@wg0` and writes `yc-vpn ready at <time>` to the serial console
 when WireGuard is active, or `yc-vpn failed at <time>: <reason>` when it is
 not. `up` waits for that line from the current boot and reports a failure with
-its reason. Nothing connects to the server over SSH.
+its reason; when cloud-init has printed its final `finished at` line for the
+boot and no report follows within one more poll, `up` fails at once instead of
+waiting out its timeout. Every file in the user data is base64-encoded, because
+`yc` replaces `$NAME` in the user-data file with environment variables; `up`
+refuses user data that still contains a `$`, which only the SSH public key can
+bring in. Nothing connects to the server over SSH.
 
 ## Cost model
 

@@ -624,6 +624,7 @@ class Deployment:
         )
         deadline = self.__timing.monotonic() + timeout
         last_error = ""
+        finished_unreported = False
         while True:
             try:
                 output = self.__cloud.serial_output(instance_id)
@@ -640,6 +641,16 @@ class Deployment:
                         f"see `yc compute instance get-serial-port-output {NAME}`"
                     )
                     raise ServerFailedError(msg)
+                if cloud_init.boot_finished(output, since):
+                    # One more poll, in case the report is written just after.
+                    if finished_unreported:
+                        msg = (
+                            "the server finished booting without reporting whether "
+                            "WireGuard is up; see "
+                            f"`yc compute instance get-serial-port-output {NAME}`"
+                        )
+                        raise ServerFailedError(msg)
+                    finished_unreported = True
             if self.__timing.monotonic() >= deadline:
                 msg = (
                     f"the server did not report within {timeout / 60:g} min"

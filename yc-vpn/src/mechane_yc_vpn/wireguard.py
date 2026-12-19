@@ -12,6 +12,7 @@ import binascii
 import secrets
 from collections.abc import Sequence
 from dataclasses import dataclass
+from ipaddress import IPv4Network
 from typing import Final
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -27,24 +28,19 @@ CLIENT_ALLOWED_IPS: Final = "0.0.0.0/0, ::/0"
 CLIENT_KEEPALIVE_SECONDS: Final = 25
 INTERFACE: Final = "wg0"
 
-# wg-quick runs these through bash; the uplink is whatever carries the default route.
-_UPLINK: Final = (
-    "$(ip -4 route show default | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p' | head -n 1)"
-)
-_POST_UP: Final = (
-    "iptables -A FORWARD -i %i -j ACCEPT; "
-    "iptables -A FORWARD -o %i -j ACCEPT; "
-    f'iptables -t nat -A POSTROUTING -o "{_UPLINK}" -j MASQUERADE'
-)
-_POST_DOWN: Final = (
-    "iptables -D FORWARD -i %i -j ACCEPT; "
-    "iptables -D FORWARD -o %i -j ACCEPT; "
-    f'iptables -t nat -D POSTROUTING -o "{_UPLINK}" -j MASQUERADE'
-)
-
 
 class WireGuardKeyError(YcVpnError):
     pass
+
+
+def _iptables_hooks(action: str, network: IPv4Network) -> str:
+    # Ubuntu's AppArmor profile for wg-quick lets its hooks execute iptables and
+    # no other helper, so NAT is keyed on the tunnel network, not the uplink.
+    return (
+        f"iptables {action} FORWARD -i %i -j ACCEPT; "
+        f"iptables {action} FORWARD -o %i -j ACCEPT; "
+        f"iptables -t nat {action} POSTROUTING -s {network} ! -o %i -j MASQUERADE"
+    )
 
 
 @dataclass(frozen=True)
@@ -115,8 +111,8 @@ def server_config(
         f"PrivateKey = {server_private_key}",
         f"ListenPort = {settings.port}",
         f"Address = {settings.server_address()}/{settings.network.prefixlen}",
-        f"PostUp = {_POST_UP}",
-        f"PostDown = {_POST_DOWN}",
+        f"PostUp = {_iptables_hooks('-A', settings.network)}",
+        f"PostDown = {_iptables_hooks('-D', settings.network)}",
     ]
     for number, client_key in enumerate(client_public_keys, start=1):
         lines += [

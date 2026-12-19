@@ -24,6 +24,8 @@ message WriteFile {
   string content = 2;
   string owner = 3;
   string permissions = 4;
+  // "b64": yc replaces $NAME in the user-data file it reads, and base64 has no $.
+  string encoding = 5;
 }
 
 message User {

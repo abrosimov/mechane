@@ -6,8 +6,9 @@ package mechane.yc_vpn.config.v1;
 
 // Every version of the file keeps the version in field 1 under this name, so
 // a reader parses this header first and then the message of that version.
+// Signed and 64-bit, so a negative or very large version is still read and named.
 message ConfigHeader {
-  optional uint32 version = 1;
+  optional int64 version = 1;
 }
 
 // Version 1 of the file.
