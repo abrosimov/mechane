@@ -63,6 +63,17 @@ class StoreChoice:
             _check_openbao_path(self.openbao_mount, "mount")
             _check_openbao_path(self.openbao_path, "path")
 
+    @property
+    def location(self) -> tuple[str, ...]:
+        # OpenBaoStore strips the slashes, so "secret/" and "secret" are one place.
+        if self.kind == "openbao":
+            return (
+                self.kind,
+                self.openbao_mount.strip("/"),
+                self.openbao_path.strip("/"),
+            )
+        return (self.kind,)
+
     def describe(self) -> str:
         match self.kind:
             case "keychain":

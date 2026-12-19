@@ -1,10 +1,15 @@
-"""Bringing the VPN up, reporting it, stopping it and tearing it down.
+"""Bringing the VPN up, reporting it, stopping it, tearing it down, moving its keys.
 
 There is one deployment: an instance, its boot disk and a static IP, all named
 ``yc-vpn``. ``up`` wakes it when it exists and creates it otherwise, trying
 zones in order and undoing whatever a refused attempt created before moving on.
+
+``move_keys`` copies the master key to the new store and reads it back before
+``config.json`` names that store, and deletes the old copy only afterwards, so
+an interruption at any step leaves the key in the store the file names.
 """
 
+import hmac
 import os
 import tempfile
 import time
@@ -93,20 +98,136 @@ class ServerFailedError(YcVpnError):
     pass
 
 
+def store_flags(choice: StoreChoice) -> str:
+    if choice.kind == "openbao":
+        return (
+            f"--store openbao --openbao-mount {choice.openbao_mount} "
+            f"--openbao-path {choice.openbao_path}"
+        )
+    return f"--store {choice.kind}"
+
+
 def resolve_store(
     remembered: StoreChoice | None, requested: StoreChoice | None
 ) -> StoreChoice:
-    if remembered is not None and requested is not None and remembered != requested:
+    if (
+        remembered is not None
+        and requested is not None
+        and remembered.location != requested.location
+    ):
         msg = (
-            f"the keys of this deployment are kept in {remembered.describe()}; "
-            f"yc-vpn does not move them to {requested.describe()}. Run "
-            "`yc-vpn destroy`, then `yc-vpn up` with the new --store"
+            f"the keys of this deployment are kept in {remembered.describe()}, "
+            f"not in {requested.describe()}; move them there with "
+            f"`yc-vpn move-keys {store_flags(requested)}`, or run `yc-vpn up` "
+            "without --store"
         )
         raise YcVpnError(msg)
     chosen = remembered if remembered is not None else requested
     if chosen is None:
         raise StoreChoiceRequiredError
     return chosen
+
+
+def _load_config(config_store: ConfigStore) -> Config:
+    config = config_store.load()
+    if config is None:
+        msg = (
+            f"no deployment is configured in {config_store.directory}; run `yc-vpn up`"
+        )
+        raise YcVpnError(msg)
+    return config
+
+
+def _same_secret(first: str, second: str) -> bool:
+    return hmac.compare_digest(first.encode(), second.encode())
+
+
+def _may_be_one_item(first: StoreChoice, second: StoreChoice) -> bool:
+    # The keyring CLI's macOS backend is the login keychain, under the same names.
+    return {first.kind, second.kind} == {"keychain", "keyring"}
+
+
+def _copy_master_key(
+    master_key: str, source: StoreChoice, target: StoreChoice, store: SecretStore
+) -> bool:
+    existing = store.load()
+    if existing is not None:
+        if not _same_secret(existing, master_key):
+            msg = (
+                f"{target.describe()} already holds another yc-vpn master key, "
+                "which yc-vpn does not overwrite; nothing was moved. Delete that "
+                "key, or choose another store"
+            )
+            raise YcVpnError(msg)
+        return False
+    store.save(master_key)
+    written = store.load()
+    if written is None or not _same_secret(written, master_key):
+        msg = (
+            f"{target.describe()} did not return the master key written to it; "
+            f"nothing was switched, and {source.describe()} still holds the key"
+        )
+        raise YcVpnError(msg)
+    return True
+
+
+def move_keys(
+    config_store: ConfigStore, open_store: OpenStore, target: StoreChoice, say: Say
+) -> None:
+    config = _load_config(config_store)
+    source = config.store
+    if source.location == target.location:
+        say(f"the keys are already kept in {source.describe()}; nothing to move")
+        return
+    master_key = open_store(source).load()
+    if master_key is None:
+        msg = (
+            f"{source.describe()} holds no yc-vpn master key, so there is nothing "
+            f"to move; {config_store.path} still names it"
+        )
+        raise YcVpnError(msg)
+    try:
+        wireguard.check_master_key(master_key)
+    except YcVpnError as err:
+        msg = f"{source.describe()} holds an unusable key ({err}); nothing was moved"
+        raise YcVpnError(msg) from err
+    say(f"read the master key from {source.describe()}")
+    copied = _copy_master_key(master_key, source, target, open_store(target))
+    if copied:
+        say(f"wrote the master key to {target.describe()} and read it back")
+    else:
+        say(f"{target.describe()} already holds this master key")
+    try:
+        config_store.save(replace(config, store=target))
+    except YcVpnError as err:
+        msg = (
+            f"{err}; it still names {source.describe()}, which keeps the key, and "
+            f"{target.describe()} holds a copy; run "
+            f"`yc-vpn move-keys {store_flags(target)}` again"
+        )
+        raise YcVpnError(msg) from err
+    say(f"{config_store.path} now names {target.describe()}")
+    if not copied and _may_be_one_item(source, target):
+        say(
+            f"kept the master key in {source.describe()} as well: "
+            f"{target.describe()} held it before the move, and when the keyring "
+            "CLI's backend is the login keychain the two are one item, so deleting "
+            "it from one would delete it from both"
+        )
+        return
+    try:
+        open_store(source).delete()
+    except YcVpnError as err:
+        msg = (
+            f"the keys are now kept in {target.describe()} and "
+            f"{config_store.path} names it, but deleting the old copy from "
+            f"{source.describe()} failed: {err}; delete it there by hand"
+        )
+        raise YcVpnError(msg) from err
+    say(
+        f"deleted the master key from {source.describe()}; the VM, its IP and "
+        "the client configs are unchanged"
+    )
 
 
 def client_config(config: Config, keys: wireguard.Keys, number: int) -> str:
@@ -128,12 +249,7 @@ def client_config(config: Config, keys: wireguard.Keys, number: int) -> str:
 def load_client_config(
     config_store: ConfigStore, open_store: OpenStore, number: int
 ) -> str:
-    config = config_store.load()
-    if config is None:
-        msg = (
-            f"no deployment is configured in {config_store.directory}; run `yc-vpn up`"
-        )
-        raise YcVpnError(msg)
+    config = _load_config(config_store)
     master_key = open_store(config.store).load()
     if master_key is None:
         msg = f"{config.store.describe()} holds no yc-vpn master key"

@@ -68,6 +68,7 @@ yc-vpn up [--store keychain|openbao|keyring] [--openbao-mount M] [--openbao-path
 yc-vpn status
 yc-vpn stop
 yc-vpn qr N [--text]
+yc-vpn move-keys --store keychain|openbao|keyring [--openbao-mount M] [--openbao-path P]
 yc-vpn destroy [--yes]
 ```
 
@@ -84,6 +85,8 @@ yc-vpn destroy [--yes]
   It reads the remembered settings and the key store only and never calls the
   cloud. Client configs are never written to disk by `yc-vpn`; a file you
   redirect them into holds a private key, so keep it private.
+- `move-keys --store S` moves the master key to another secret store; see
+  [Moving the keys](#moving-the-keys). Like `qr`, it never calls the cloud.
 - `destroy` lists what it will delete (instance, disk, static IP, the master
   key in its store and the config directory described under
   [Files](#files)), asks for confirmation unless `--yes` is given, and deletes
@@ -107,10 +110,10 @@ first.
 
 All private keys are derived from one random master key, which lives in a
 secret store you choose on the first `up`, with `--store` or, when `up` runs
-in a terminal, at a prompt. The choice is remembered; a later `--store` that
-differs from it is refused, because `yc-vpn` does not move keys between
-stores (`destroy` and `up` again to switch). The master key is never passed
-on a command line.
+in a terminal, at a prompt. The choice is remembered; a later `up --store`
+that differs from it is refused and points to `move-keys`, which switches
+stores without touching the VM. The master key is never passed on a command
+line.
 
 | Store | Prerequisites | Where the key is |
 |---|---|---|
@@ -126,7 +129,46 @@ yc-vpn up --store keyring
 
 The OpenBao token needs `create`, `update` and `read` on
 `<mount>/data/<path>`, and `delete` on `<mount>/metadata/<path>` for
-`destroy`.
+`destroy` and for `move-keys` away from OpenBao.
+
+### Moving the keys
+
+```
+BAO_ADDR=https://bao.example.org yc-vpn move-keys --store openbao --openbao-path vpn/yc
+```
+
+`move-keys` moves the master key from the store named in `config.json` to the
+one given with `--store`, and keeps everything else: the VM, its static IP,
+the settings and the keys themselves, so the client configs keep working. It
+needs no cloud access. In order, it:
+
+1. reads the master key from the current store and checks that it is a
+   master key;
+2. writes it to the new store and reads it back, failing unless the same key
+   comes back;
+3. points `config.json` at the new store;
+4. deletes the key from the old store.
+
+An interruption at any step leaves the key in the store `config.json` names.
+After an interruption before step 3, `config.json` still names the old store,
+and running `move-keys` again with the same `--store` finishes the move. After
+one between steps 3 and 4, the move is done but the old copy stays; delete it
+from the old store by hand.
+
+- When the new store is the one already named, nothing happens.
+- When the new store already holds a different master key, `move-keys`
+  refuses and changes nothing; delete that key or choose another store.
+- When the new store already holds the same key, it is not written again.
+  If the move is between `keychain` and `keyring`, the old copy is then kept,
+  because with the keyring CLI's macOS backend both names are the same
+  keychain item and deleting one would delete the other.
+- When the old copy cannot be deleted, the move still stands and `move-keys`
+  exits with an error asking you to delete that copy by hand.
+- Without a `config.json` there is nothing to move; run `up` first.
+
+Both stores are reached with the same environment, so moving between two
+OpenBao servers in one step is not possible; between two paths or mounts of
+the same server it is.
 
 ### Zones
 

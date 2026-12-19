@@ -1,4 +1,4 @@
-"""The ``yc-vpn`` command line: ``up``, ``status``, ``stop``, ``qr`` and ``destroy``."""
+"""The ``yc-vpn`` command line: up, status, stop, qr, move-keys and destroy."""
 
 import argparse
 import sys
@@ -18,6 +18,7 @@ from mechane_yc_vpn.deployment import (
     UpRequest,
     UpResult,
     load_client_config,
+    move_keys,
 )
 from mechane_yc_vpn.errors import YcVpnError
 from mechane_yc_vpn.settings import (
@@ -102,6 +103,28 @@ def _zone_list(text: str) -> tuple[str, ...]:
     return zones
 
 
+def _add_store_options(
+    parser: argparse.ArgumentParser, *, required: bool, help_text: str
+) -> None:
+    _ = parser.add_argument(
+        "--store",
+        type=_store_kind,
+        required=required,
+        metavar="|".join(STORE_KINDS),
+        help=help_text,
+    )
+    _ = parser.add_argument(
+        "--openbao-mount",
+        metavar="MOUNT",
+        help=f"KV v2 mount for --store openbao (default: {DEFAULT_OPENBAO_MOUNT})",
+    )
+    _ = parser.add_argument(
+        "--openbao-path",
+        metavar="PATH",
+        help=f"secret path for --store openbao (default: {DEFAULT_OPENBAO_PATH})",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="yc-vpn",
@@ -169,21 +192,10 @@ def build_parser() -> argparse.ArgumentParser:
             f"created (default: {DEFAULT_SSH_KEY}, skipped when absent)"
         ),
     )
-    _ = up.add_argument(
-        "--store",
-        type=_store_kind,
-        metavar="|".join(STORE_KINDS),
-        help="where to keep the keys; asked once, then remembered",
-    )
-    _ = up.add_argument(
-        "--openbao-mount",
-        metavar="MOUNT",
-        help=f"KV v2 mount for --store openbao (default: {DEFAULT_OPENBAO_MOUNT})",
-    )
-    _ = up.add_argument(
-        "--openbao-path",
-        metavar="PATH",
-        help=f"secret path for --store openbao (default: {DEFAULT_OPENBAO_PATH})",
+    _add_store_options(
+        up,
+        required=False,
+        help_text="where to keep the keys; asked once, then remembered",
     )
 
     _ = commands.add_parser("status", help="show the instance, its IP and settings")
@@ -198,6 +210,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print the WireGuard config text instead of a QR code",
     )
+
+    move = commands.add_parser(
+        "move-keys",
+        help="move the keys to another store, keeping the VM; without the cloud",
+    )
+    _add_store_options(move, required=True, help_text="the store to move the keys to")
 
     destroy = commands.add_parser(
         "destroy",
@@ -304,11 +322,20 @@ def _confirm_destroy(plan: DestroyPlan, ask: Callable[[str], str]) -> bool:
     return answer.strip().lower() in _YES
 
 
+def _move_keys(target: StoreChoice | None) -> None:
+    if target is None:
+        raise StoreChoiceRequiredError
+    move_keys(ConfigStore(default_config_directory()), open_store, target, print)
+
+
 def _run(arguments: Arguments) -> None:
     if arguments.command == "qr":
         _qr(arguments)
         return
     requested = _requested_store(arguments)
+    if arguments.command == "move-keys":
+        _move_keys(requested)
+        return
     cloud = Cloud(YcCli.from_path())
     _ = cloud.folder_id()
     deployment = Deployment(
