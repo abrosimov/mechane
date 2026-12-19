@@ -1,0 +1,1043 @@
+"""Bringing the VPN up, stopping it and tearing it down against a fake cloud.
+
+``FakeYc`` stands in for the yc CLI: it keeps instances, disks, addresses and
+subnets as state, answers the commands ``Cloud`` sends, records every call, and
+raises an injected ``YcError`` where a test asks for one. Its clock is the
+test's fake clock, so the boot reports it prints and the deployment's waiting
+share one notion of time.
+"""
+
+import base64
+import itertools
+import json
+import re
+import stat
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Literal
+
+import pytest
+
+from mechane_yc_vpn.cloud import Cloud
+from mechane_yc_vpn.config import Config, ConfigStore
+from mechane_yc_vpn.deployment import (
+    Deployment,
+    Environment,
+    ForeignResourceError,
+    ServerFailedError,
+    StoreChoiceRequiredError,
+    Timing,
+    UpRequest,
+    load_client_config,
+    resolve_store,
+)
+from mechane_yc_vpn.errors import YcVpnError
+from mechane_yc_vpn.settings import Settings, SettingsOverrides
+from mechane_yc_vpn.stores import SecretStore, StoreChoice
+from mechane_yc_vpn.wireguard import derive_keys
+from mechane_yc_vpn.yc import JsonValue, YcError, YcFailure
+from mechane_yc_vpn.zones import DEFAULT_ZONES
+
+A, D, E, B = DEFAULT_ZONES
+START = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+BANNER = "[    0.000000] Linux version 6.8.0-60-generic (fake)\n"
+FAILURE_REASON = "wg-quick@wg0 is failed: x"
+MASTER = base64.b64encode(bytes(range(32))).decode()
+KEYCHAIN = StoreChoice("keychain")
+KEYRING = StoreChoice("keyring")
+NETWORK_ID = "enp-default"
+INSTANCE_IP = "203.0.113.10"
+MUTATING_VERBS = frozenset({"create", "start", "stop", "delete", "add-labels"})
+
+type Boot = Literal["ready", "failed", "banner only", "nothing"]
+
+
+def managed() -> dict[str, str]:
+    return {"managed-by": "yc-vpn"}
+
+
+class FakeClock:
+    def __init__(self, start: datetime) -> None:
+        self.__start = start
+        self.elapsed = 0.0
+        self.sleeps: list[float] = []
+
+    def now(self) -> datetime:
+        return self.__start + timedelta(seconds=self.elapsed)
+
+    def monotonic(self) -> float:
+        return self.elapsed
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.elapsed += seconds
+
+
+@dataclass
+class FakeInstance:
+    instance_id: str
+    zone_id: str
+    status: str
+    labels: dict[str, str] = field(default_factory=managed)
+    nat_address: str | None = INSTANCE_IP
+    next_statuses: list[str] = field(default_factory=list)
+
+    def document(self) -> JsonValue:
+        address: dict[str, JsonValue] = {"address": "10.128.0.5"}
+        if self.nat_address is not None:
+            address["one_to_one_nat"] = {"address": self.nat_address}
+        return {
+            "id": self.instance_id,
+            "name": "yc-vpn",
+            "zone_id": self.zone_id,
+            "status": self.status,
+            "labels": dict(self.labels),
+            "network_interfaces": [{"primary_v4_address": address}],
+        }
+
+
+@dataclass
+class FakeAddress:
+    address_id: str
+    ip: str
+    zone_id: str
+    labels: dict[str, str] = field(default_factory=managed)
+
+    def document(self) -> JsonValue:
+        return {
+            "id": self.address_id,
+            "name": "yc-vpn",
+            "external_ipv4_address": {"address": self.ip, "zone_id": self.zone_id},
+            "labels": dict(self.labels),
+        }
+
+
+@dataclass
+class FakeDisk:
+    disk_id: str
+    labels: dict[str, str] = field(default_factory=managed)
+
+    def document(self) -> JsonValue:
+        return {"id": self.disk_id, "name": "yc-vpn", "labels": dict(self.labels)}
+
+
+@dataclass
+class FakeSubnet:
+    subnet_id: str
+    zone_id: str
+    cidr: str
+    name: str = ""
+
+    def document(self) -> JsonValue:
+        return {
+            "id": self.subnet_id,
+            "name": self.name or f"default-{self.zone_id}",
+            "zone_id": self.zone_id,
+            "network_id": NETWORK_ID,
+            "v4_cidr_blocks": [self.cidr],
+        }
+
+
+@dataclass(frozen=True)
+class Injected:
+    prefix: tuple[str, ...]
+    code: str
+    message: str
+    zone: str | None = None
+
+
+def option(args: Sequence[str], name: str) -> str:
+    return args[list(args).index(name) + 1]
+
+
+def zone_of(args: Sequence[str]) -> str | None:
+    if "--zone" in args:
+        return option(args, "--zone")
+    return next(
+        (arg.removeprefix("zone=") for arg in args if arg.startswith("zone=")), None
+    )
+
+
+def key_values(text: str) -> dict[str, str]:
+    return {
+        key: value
+        for key, _, value in (part.partition("=") for part in text.split(","))
+    }
+
+
+type TextHandler = Callable[[Sequence[str]], str]
+type JsonHandler = Callable[[Sequence[str]], JsonValue]
+
+
+class FakeYc:
+    def __init__(self, clock: FakeClock, events: list[str]) -> None:
+        self.__clock = clock
+        self.__events = events
+        self.__ids = itertools.count(1)
+        self.calls: list[tuple[str, ...]] = []
+        self.timeouts: list[float] = []
+        self.failures: list[Injected] = []
+        self.zones: dict[str, str] = dict.fromkeys(DEFAULT_ZONES, "UP")
+        self.quotas: dict[str, tuple[int, int]] = {}
+        self.instances: list[FakeInstance] = []
+        self.addresses: list[FakeAddress] = []
+        self.disks: list[FakeDisk] = []
+        self.subnets: list[FakeSubnet] = [
+            FakeSubnet(f"subnet-{zone}", zone, cidr)
+            for zone, cidr in zip(
+                DEFAULT_ZONES,
+                ("10.128.0.0/24", "10.130.0.0/24", "10.131.0.0/24", "10.129.0.0/24"),
+                strict=True,
+            )
+        ]
+        self.serial: dict[str, str] = {}
+        self.boot: Boot = "ready"
+        self.auto_delete_disk = True
+        self.user_data: list[str] = []
+        self.user_data_modes: list[int] = []
+        self.on_instance_create: Callable[[], None] | None = None
+        self.__text: dict[tuple[str, ...], TextHandler] = {
+            ("config", "get", "folder-id"): lambda _: "b1gfolder\n",
+            ("compute", "instance", "get-serial-port-output"): self.__serial,
+            ("compute", "instance", "start"): self.__start,
+            ("compute", "instance", "stop"): self.__stop,
+            ("compute", "instance", "delete"): self.__delete_instance,
+            ("compute", "disk", "add-labels"): self.__label_disk,
+            ("compute", "disk", "delete"): self.__delete_disk,
+            ("vpc", "address", "delete"): self.__delete_address,
+            ("vpc", "subnet", "delete"): self.__delete_subnet,
+        }
+        self.__json: dict[tuple[str, ...], JsonHandler] = {
+            ("resource-manager", "folder", "get"): self.__folder,
+            ("quota-manager", "quota-limit", "list"): self.__quota_limits,
+            ("compute", "zone", "list"): self.__list_zones,
+            ("compute", "instance", "list"): self.__list_instances,
+            ("compute", "instance", "create"): self.__create_instance,
+            ("compute", "disk", "list"): lambda _: [
+                disk.document() for disk in self.disks
+            ],
+            ("vpc", "address", "list"): lambda _: [
+                address.document() for address in self.addresses
+            ],
+            ("vpc", "address", "create"): self.__create_address,
+            ("vpc", "network", "list"): lambda _: [
+                {"id": NETWORK_ID, "name": "default"}
+            ],
+            ("vpc", "subnet", "list"): lambda _: [
+                subnet.document() for subnet in self.subnets
+            ],
+            ("vpc", "subnet", "create"): self.__create_subnet,
+        }
+
+    def run(self, args: Sequence[str], *, timeout: float) -> str:
+        self.__enter(args, timeout)
+        return self.__text[tuple(args[:3])](args)
+
+    def run_json(self, args: Sequence[str], *, timeout: float) -> JsonValue:
+        self.__enter(args, timeout)
+        return self.__json[tuple(args[:3])](args)
+
+    def mutations(self) -> list[tuple[str, ...]]:
+        return [call for call in self.calls if call[2] in MUTATING_VERBS]
+
+    def instance(self) -> FakeInstance:
+        [instance] = self.instances
+        return instance
+
+    def __enter(self, args: Sequence[str], timeout: float) -> None:
+        self.calls.append(tuple(args))
+        self.timeouts.append(timeout)
+        if args[2] in MUTATING_VERBS:
+            self.__events.append(" ".join(args[:3]))
+        for failure in self.failures:
+            matches = tuple(args[: len(failure.prefix)]) == failure.prefix
+            if matches and failure.zone in {None, zone_of(args)}:
+                raise YcError(args, YcFailure(failure.code, failure.message))
+
+    def __new_id(self, kind: str) -> str:
+        return f"{kind}-{next(self.__ids)}"
+
+    def __boot(self, instance: FakeInstance) -> None:
+        epoch = int(self.__clock.now().timestamp())
+        lines = {
+            "ready": f"{BANNER}yc-vpn ready at {epoch}\n",
+            "failed": f"{BANNER}yc-vpn failed at {epoch}: {FAILURE_REASON}\n",
+            "banner only": BANNER,
+            "nothing": "",
+        }
+        previous = self.serial.get(instance.instance_id, "")
+        self.serial[instance.instance_id] = previous + lines[self.boot]
+
+    def __by_id[T](
+        self, items: list[T], args: Sequence[str], key: Callable[[T], str]
+    ) -> T:
+        wanted = option(args, "--id")
+        return next(item for item in items if key(item) == wanted)
+
+    def __serial(self, args: Sequence[str]) -> str:
+        return self.serial.get(option(args, "--id"), "")
+
+    def __start(self, args: Sequence[str]) -> str:
+        instance = self.__by_id(self.instances, args, lambda item: item.instance_id)
+        instance.status = "RUNNING"
+        self.__boot(instance)
+        return ""
+
+    def __stop(self, args: Sequence[str]) -> str:
+        instance = self.__by_id(self.instances, args, lambda item: item.instance_id)
+        instance.status = "STOPPED"
+        return ""
+
+    def __delete_instance(self, args: Sequence[str]) -> str:
+        instance = self.__by_id(self.instances, args, lambda item: item.instance_id)
+        self.instances.remove(instance)
+        if self.auto_delete_disk:
+            self.disks.clear()
+        return ""
+
+    def __label_disk(self, args: Sequence[str]) -> str:
+        disk = self.__by_id(self.disks, args, lambda item: item.disk_id)
+        disk.labels |= key_values(option(args, "--labels"))
+        return ""
+
+    def __delete_disk(self, args: Sequence[str]) -> str:
+        self.disks.remove(self.__by_id(self.disks, args, lambda item: item.disk_id))
+        return ""
+
+    def __delete_address(self, args: Sequence[str]) -> str:
+        self.addresses.remove(
+            self.__by_id(self.addresses, args, lambda item: item.address_id)
+        )
+        return ""
+
+    def __delete_subnet(self, args: Sequence[str]) -> str:
+        self.subnets.remove(
+            self.__by_id(self.subnets, args, lambda item: item.subnet_id)
+        )
+        return ""
+
+    def __folder(self, args: Sequence[str]) -> JsonValue:
+        return {"id": args[3], "cloud_id": "b1gcloud"}
+
+    def __quota_limits(self, args: Sequence[str]) -> JsonValue:
+        service = option(args, "--service")
+        return {
+            "quota_limits": [
+                {"quota_id": quota_id, "limit": limit, "usage": usage}
+                for quota_id, (limit, usage) in self.quotas.items()
+                if quota_id.startswith(f"{service}.")
+            ]
+        }
+
+    def __list_zones(self, _: Sequence[str]) -> JsonValue:
+        return [{"id": zone, "status": status} for zone, status in self.zones.items()]
+
+    def __list_instances(self, _: Sequence[str]) -> JsonValue:
+        for instance in self.instances:
+            if instance.next_statuses:
+                instance.status = instance.next_statuses.pop(0)
+        return [instance.document() for instance in self.instances]
+
+    def __create_instance(self, args: Sequence[str]) -> JsonValue:
+        user_data = Path(
+            option(args, "--metadata-from-file").removeprefix("user-data=")
+        )
+        self.user_data.append(user_data.read_text(encoding="utf-8"))
+        self.user_data_modes.append(stat.S_IMODE(user_data.stat().st_mode))
+        if self.on_instance_create is not None:
+            self.on_instance_create()
+        interface = key_values(option(args, "--network-interface"))
+        instance = FakeInstance(
+            self.__new_id("instance"),
+            option(args, "--zone"),
+            "RUNNING",
+            labels=key_values(option(args, "--labels")),
+            nat_address=interface["nat-address"],
+        )
+        self.instances.append(instance)
+        self.disks.append(FakeDisk(self.__new_id("disk"), labels={}))
+        self.__boot(instance)
+        return instance.document()
+
+    def __create_address(self, args: Sequence[str]) -> JsonValue:
+        number = next(self.__ids)
+        zone = option(args, "--external-ipv4").removeprefix("zone=")
+        address = FakeAddress(
+            f"address-{number}",
+            f"203.0.113.{number}",
+            zone,
+            labels=key_values(option(args, "--labels")),
+        )
+        self.addresses.append(address)
+        return address.document()
+
+    def __create_subnet(self, args: Sequence[str]) -> JsonValue:
+        subnet = FakeSubnet(
+            self.__new_id("subnet"),
+            option(args, "--zone"),
+            option(args, "--range"),
+            name=option(args, "--name"),
+        )
+        self.subnets.append(subnet)
+        return subnet.document()
+
+
+class FakeStores:
+    def __init__(self, events: list[str], settings_directory: Path) -> None:
+        self.__events = events
+        self.__settings_directory = settings_directory
+        self.secrets: dict[StoreChoice, str] = {}
+        self.saved: list[str] = []
+        self.opened: list[StoreChoice] = []
+
+    def open(self, choice: StoreChoice) -> SecretStore:
+        self.opened.append(choice)
+        return FakeSecretStore(self, choice)
+
+    def delete(self, choice: StoreChoice) -> None:
+        settings = "present" if self.__settings_directory.exists() else "gone"
+        self.__events.append(f"store delete, settings {settings}")
+        _ = self.secrets.pop(choice, None)
+
+
+class FakeSecretStore:
+    def __init__(self, stores: FakeStores, choice: StoreChoice) -> None:
+        self.__stores = stores
+        self.__choice = choice
+
+    def load(self) -> str | None:
+        return self.__stores.secrets.get(self.__choice)
+
+    def save(self, secret: str) -> None:
+        self.__stores.saved.append(secret)
+        self.__stores.secrets[self.__choice] = secret
+
+    def delete(self) -> None:
+        self.__stores.delete(self.__choice)
+
+
+@dataclass
+class World:
+    clock: FakeClock
+    yc: FakeYc
+    stores: FakeStores
+    configs: ConfigStore
+    events: list[str]
+    said: list[str]
+    deployment: Deployment
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> World:
+    events: list[str] = []
+    said: list[str] = []
+    clock = FakeClock(START)
+    yc = FakeYc(clock, events)
+    configs = ConfigStore(tmp_path / "config" / "yc-vpn")
+    stores = FakeStores(events, configs.directory)
+    timing = Timing(now=clock.now, monotonic=clock.monotonic, sleep=clock.sleep)
+    environment = Environment(
+        cloud=Cloud(yc),
+        configs=configs,
+        open_store=stores.open,
+        say=said.append,
+        timing=timing,
+    )
+    return World(clock, yc, stores, configs, events, said, Deployment(environment))
+
+
+def deploy_existing(
+    world: World, status: str, *, settings: Settings | None = None
+) -> FakeInstance:
+    world.configs.save(
+        Config(KEYCHAIN, settings or Settings(), endpoint_ip=INSTANCE_IP)
+    )
+    world.stores.secrets[KEYCHAIN] = MASTER
+    instance = FakeInstance("instance-old", A, status)
+    world.yc.instances.append(instance)
+    world.yc.disks.append(FakeDisk("disk-old"))
+    world.yc.addresses.append(FakeAddress("address-old", INSTANCE_IP, A))
+    return instance
+
+
+def ready_line(at: datetime) -> str:
+    return f"yc-vpn ready at {int(at.timestamp())}\n"
+
+
+def user_data_document(user_data: str) -> Mapping[str, JsonValue]:
+    document: JsonValue = json.loads(user_data.removeprefix("#cloud-config\n"))
+    match document:
+        case {**fields}:
+            return fields
+        case _:
+            pytest.fail("the user data is not a JSON object")
+
+
+def test_resolve_store_takes_the_requested_store_when_none_is_remembered() -> None:
+    assert resolve_store(None, KEYCHAIN) == KEYCHAIN
+
+
+def test_resolve_store_takes_the_remembered_store_when_none_is_requested() -> None:
+    assert resolve_store(KEYRING, None) == KEYRING
+
+
+def test_resolve_store_refuses_to_move_the_keys_to_another_openbao_path() -> None:
+    remembered = StoreChoice("openbao", openbao_path="yc-vpn")
+    requested = StoreChoice("openbao", openbao_path="other")
+
+    with pytest.raises(YcVpnError, match="Run `yc-vpn destroy`"):
+        _ = resolve_store(remembered, requested)
+
+
+def test_resolve_store_without_any_choice_asks_for_the_flag() -> None:
+    with pytest.raises(StoreChoiceRequiredError, match="--store"):
+        _ = resolve_store(None, None)
+
+
+def test_up_on_a_running_server_with_a_fresh_report_only_waits(world: World) -> None:
+    instance = deploy_existing(world, "RUNNING")
+    world.yc.serial[instance.instance_id] = BANNER + ready_line(START)
+
+    result = world.deployment.up(UpRequest())
+
+    assert world.yc.mutations() == []
+    assert (result.zone, result.endpoint) == (A, f"{INSTANCE_IP}:43517")
+
+
+def test_up_on_a_running_server_without_a_report_times_out(world: World) -> None:
+    instance = deploy_existing(world, "RUNNING")
+    world.yc.serial[instance.instance_id] = BANNER
+
+    with pytest.raises(YcVpnError, match="get-serial-port-output") as caught:
+        _ = world.deployment.up(UpRequest())
+
+    assert type(caught.value) is YcVpnError
+    assert world.clock.monotonic() >= 600
+    assert world.yc.mutations() == []
+
+
+def test_up_on_a_stopped_server_starts_it_and_waits_for_the_new_boot(
+    world: World,
+) -> None:
+    instance = deploy_existing(world, "STOPPED")
+    world.yc.serial[instance.instance_id] = BANNER + ready_line(
+        START - timedelta(hours=1)
+    )
+
+    _ = world.deployment.up(UpRequest())
+
+    assert world.yc.mutations() == [
+        ("compute", "instance", "start", "--id", instance.instance_id)
+    ]
+
+
+def test_up_after_a_start_ignores_a_report_older_than_the_start(
+    world: World,
+) -> None:
+    instance = deploy_existing(world, "STOPPED")
+    world.yc.serial[instance.instance_id] = BANNER + ready_line(
+        START - timedelta(hours=1)
+    )
+    world.yc.boot = "nothing"
+
+    with pytest.raises(YcVpnError, match="did not report"):
+        _ = world.deployment.up(UpRequest())
+
+    assert world.yc.mutations() == [
+        ("compute", "instance", "start", "--id", instance.instance_id)
+    ]
+
+
+def test_up_on_a_stopping_server_waits_for_stopped_then_starts(world: World) -> None:
+    instance = deploy_existing(world, "STOPPING")
+    instance.next_statuses = ["STOPPING", "STOPPING", "STOPPED"]
+
+    _ = world.deployment.up(UpRequest())
+
+    lists_and_starts = [
+        call[2] for call in world.yc.calls if call[2] in {"list", "start"}
+    ]
+    assert lists_and_starts[:4] == ["list", "list", "list", "start"]
+    assert world.clock.sleeps == [5.0]
+
+
+def test_up_on_a_server_in_error_suggests_destroy(world: World) -> None:
+    _ = deploy_existing(world, "ERROR")
+
+    with pytest.raises(YcVpnError, match="is ERROR; run `yc-vpn destroy`"):
+        _ = world.deployment.up(UpRequest())
+
+    assert world.yc.mutations() == []
+
+
+def test_up_whose_server_reports_failure_raises_its_reason(world: World) -> None:
+    _ = deploy_existing(world, "STOPPED")
+    world.yc.boot = "failed"
+
+    with pytest.raises(ServerFailedError, match=re.escape(FAILURE_REASON)):
+        _ = world.deployment.up(UpRequest())
+
+
+def test_up_without_a_deployment_stores_one_new_key_and_remembers_it(
+    world: World,
+) -> None:
+    remembered_at_creation: list[Config | None] = []
+    world.yc.on_instance_create = lambda: remembered_at_creation.append(
+        world.configs.load()
+    )
+
+    result = world.deployment.up(UpRequest(store=KEYRING))
+
+    [master_key] = world.stores.saved
+    [address] = world.yc.addresses
+    assert len(base64.b64decode(master_key, validate=True)) == 32
+    assert world.stores.secrets == {KEYRING: master_key}
+    assert remembered_at_creation == [Config(KEYRING, Settings())]
+    assert world.configs.load() == Config(KEYRING, Settings(), endpoint_ip=address.ip)
+    assert result.endpoint == f"{address.ip}:43517"
+
+
+def test_user_data_carries_the_server_key_derived_from_the_stored_key(
+    world: World,
+) -> None:
+    _ = world.deployment.up(UpRequest(store=KEYCHAIN))
+
+    [master_key] = world.stores.saved
+    [user_data] = world.yc.user_data
+    assert derive_keys(master_key, 3).server_private_key in user_data
+
+
+def test_up_reuses_the_key_of_a_remembered_deployment(world: World) -> None:
+    world.configs.save(Config(KEYRING, Settings(clients=2)))
+    world.stores.secrets[KEYRING] = MASTER
+
+    _ = world.deployment.up(UpRequest())
+
+    [user_data] = world.yc.user_data
+    assert world.stores.saved == []
+    assert derive_keys(MASTER, 2).server_private_key in user_data
+
+
+def test_up_with_an_instance_but_no_settings_suggests_destroy(world: World) -> None:
+    world.yc.instances.append(FakeInstance("instance-old", A, "RUNNING"))
+
+    with pytest.raises(YcVpnError, match="run `yc-vpn destroy`"):
+        _ = world.deployment.up(UpRequest(store=KEYCHAIN))
+
+    assert world.yc.mutations() == []
+
+
+def test_up_with_an_instance_but_no_key_suggests_destroy(world: World) -> None:
+    _ = deploy_existing(world, "RUNNING")
+    world.stores.secrets.clear()
+
+    with pytest.raises(
+        YcVpnError, match="holds no yc-vpn master key; run `yc-vpn destroy`"
+    ):
+        _ = world.deployment.up(UpRequest())
+
+    assert world.yc.mutations() == []
+
+
+def test_up_with_another_store_than_remembered_calls_no_cloud(world: World) -> None:
+    world.configs.save(Config(KEYCHAIN, Settings()))
+
+    with pytest.raises(YcVpnError, match="does not move them"):
+        _ = world.deployment.up(UpRequest(store=KEYRING))
+
+    assert world.yc.calls == []
+    assert world.stores.opened == []
+
+
+def test_up_with_other_settings_than_deployed_lists_the_conflicts(
+    world: World,
+) -> None:
+    _ = deploy_existing(world, "RUNNING")
+    request = UpRequest(overrides=SettingsOverrides(idle_timeout_seconds=2700))
+
+    with pytest.raises(
+        YcVpnError, match=re.escape("idle timeout: deployed 2h, requested 45m")
+    ):
+        _ = world.deployment.up(request)
+
+    assert world.yc.mutations() == []
+
+
+@pytest.mark.parametrize(
+    ("auto_delete_disk", "expected"),
+    [
+        pytest.param(
+            True,
+            [
+                "compute instance delete",
+                "vpc address delete",
+                "store delete, settings present",
+            ],
+            id="disk deleted with the instance",
+        ),
+        pytest.param(
+            False,
+            [
+                "compute instance delete",
+                "compute disk delete",
+                "vpc address delete",
+                "store delete, settings present",
+            ],
+            id="disk left behind",
+        ),
+    ],
+)
+def test_destroy_deletes_cloud_resources_then_the_key_then_the_settings(
+    world: World, *, auto_delete_disk: bool, expected: list[str]
+) -> None:
+    _ = deploy_existing(world, "RUNNING")
+    world.yc.auto_delete_disk = auto_delete_disk
+
+    world.deployment.destroy(world.deployment.destroy_plan())
+
+    assert world.events == expected
+    assert (world.yc.instances, world.yc.disks, world.yc.addresses) == ([], [], [])
+    assert world.stores.secrets == {}
+    assert not world.configs.directory.exists()
+
+
+def test_destroy_with_unreadable_settings_keeps_the_key_and_deletes_the_rest(
+    world: World,
+) -> None:
+    _ = deploy_existing(world, "RUNNING")
+    _ = world.configs.path.write_text("{not json", encoding="utf-8")
+
+    plan = world.deployment.destroy_plan()
+    world.deployment.destroy(plan)
+
+    assert plan.config is None
+    assert any(line.endswith("stays in place") for line in world.said)
+    assert world.events == ["compute instance delete", "vpc address delete"]
+    assert world.stores.secrets == {KEYCHAIN: MASTER}
+    assert not world.configs.directory.exists()
+
+
+def test_load_client_config_without_settings_says_to_run_up(world: World) -> None:
+    with pytest.raises(YcVpnError, match="no deployment is configured"):
+        _ = load_client_config(world.configs, world.stores.open, 1)
+
+
+def test_load_client_config_without_an_endpoint_says_to_run_up(world: World) -> None:
+    world.configs.save(Config(KEYCHAIN, Settings()))
+    world.stores.secrets[KEYCHAIN] = MASTER
+
+    with pytest.raises(YcVpnError, match="not known yet; run `yc-vpn up`"):
+        _ = load_client_config(world.configs, world.stores.open, 1)
+
+
+@pytest.mark.parametrize("number", [0, 4])
+def test_load_client_config_outside_the_clients_raises(
+    world: World, number: int
+) -> None:
+    world.configs.save(Config(KEYCHAIN, Settings(), endpoint_ip=INSTANCE_IP))
+    world.stores.secrets[KEYCHAIN] = MASTER
+
+    with pytest.raises(YcVpnError, match=f"client {number} is outside 1-3"):
+        _ = load_client_config(world.configs, world.stores.open, number)
+
+
+def test_load_client_config_builds_the_config_without_the_cloud(world: World) -> None:
+    world.configs.save(Config(KEYCHAIN, Settings(), endpoint_ip=INSTANCE_IP))
+    world.stores.secrets[KEYCHAIN] = MASTER
+
+    lines = load_client_config(world.configs, world.stores.open, 2).splitlines()
+
+    assert f"PrivateKey = {derive_keys(MASTER, 3).client_private_keys[1]}" in lines
+    assert f"Endpoint = {INSTANCE_IP}:43517" in lines
+    assert "DNS = 77.88.8.8" in lines
+    assert world.yc.calls == []
+
+
+def test_a_refused_zone_is_cleaned_up_and_the_next_zone_tried(world: World) -> None:
+    world.yc.subnets = [item for item in world.yc.subnets if item.zone_id != A]
+    world.yc.failures.append(
+        Injected(
+            ("compute", "instance", "create"),
+            "ResourceExhausted",
+            "The limit on cores is exceeded",
+            zone=A,
+        )
+    )
+
+    result = world.deployment.up(UpRequest(store=KEYCHAIN))
+
+    assert result.zone == D
+    assert world.events == [
+        "vpc subnet create",
+        "vpc address create",
+        "compute instance create",
+        "vpc address delete",
+        "vpc subnet delete",
+        "vpc address create",
+        "compute instance create",
+        "compute disk add-labels",
+    ]
+    assert f"{A}: refused: The limit on cores is exceeded" in world.said
+    assert [address.zone_id for address in world.yc.addresses] == [D]
+    assert A not in {subnet.zone_id for subnet in world.yc.subnets}
+
+
+def test_all_zones_refused_lists_each_with_its_reason(world: World) -> None:
+    world.yc.failures += [
+        Injected(
+            ("compute", "instance", "create"),
+            "FailedPrecondition",
+            f"no capacity in {zone}",
+            zone=zone,
+        )
+        for zone in DEFAULT_ZONES
+    ]
+
+    with pytest.raises(YcVpnError, match="no zone could host yc-vpn") as caught:
+        _ = world.deployment.up(UpRequest(store=KEYCHAIN))
+
+    for zone in DEFAULT_ZONES:
+        assert f"\n  {zone}: no capacity in {zone}\n" in str(caught.value)
+    assert (world.yc.instances, world.yc.addresses) == ([], [])
+
+
+def test_a_refusal_that_is_not_about_the_zone_cleans_up_and_aborts(
+    world: World,
+) -> None:
+    world.yc.failures.append(
+        Injected(
+            ("compute", "instance", "create"),
+            "PermissionDenied",
+            "Permission denied",
+            zone=A,
+        )
+    )
+
+    with pytest.raises(YcError) as caught:
+        _ = world.deployment.up(UpRequest(store=KEYCHAIN))
+
+    creates = [
+        call for call in world.yc.calls if call[:3] == ("compute", "instance", "create")
+    ]
+    assert caught.value.code == "PermissionDenied"
+    assert [zone_of(call) for call in creates] == [A]
+    assert world.yc.addresses == []
+
+
+def test_a_zone_without_a_subnet_gets_a_free_slash_24(world: World) -> None:
+    world.yc.subnets = [
+        FakeSubnet("subnet-d", D, "10.128.0.0/24"),
+        FakeSubnet("subnet-b", B, "10.129.0.0/24"),
+    ]
+
+    _ = world.deployment.up(UpRequest(store=KEYCHAIN))
+
+    [create] = [
+        call for call in world.yc.calls if call[:3] == ("vpc", "subnet", "create")
+    ]
+    assert option(create, "--name") == "yc-vpn-ru-central1-a"
+    assert option(create, "--zone") == A
+    assert option(create, "--network-id") == NETWORK_ID
+    assert option(create, "--range") == "10.128.1.0/24"
+    assert option(create, "--labels") == "managed-by=yc-vpn"
+
+
+def test_failing_quota_lookup_tries_every_zone(world: World) -> None:
+    world.yc.quotas = {"vpc.externalStaticAddresses.count": (1, 1)}
+    world.yc.failures.append(
+        Injected(("quota-manager",), "PermissionDenied", "Permission denied")
+    )
+
+    result = world.deployment.up(UpRequest(store=KEYCHAIN))
+
+    assert result.zone == A
+    assert any(
+        line.startswith("quotas unavailable (") and line.endswith("trying every zone")
+        for line in world.said
+    )
+
+
+def test_labelled_leftovers_are_deleted_before_creation(world: World) -> None:
+    world.yc.addresses.append(FakeAddress("address-left", "198.51.100.9", B))
+    world.yc.disks.append(FakeDisk("disk-left"))
+
+    _ = world.deployment.up(UpRequest(store=KEYCHAIN))
+
+    assert world.yc.mutations()[:3] == [
+        ("vpc", "address", "delete", "--id", "address-left"),
+        ("compute", "disk", "delete", "--id", "disk-left"),
+        (
+            "vpc",
+            "address",
+            "create",
+            "--name",
+            "yc-vpn",
+            "--external-ipv4",
+            f"zone={A}",
+            "--labels",
+            "managed-by=yc-vpn",
+        ),
+    ]
+
+
+def add_unlabelled_address(yc: FakeYc) -> None:
+    yc.addresses.append(FakeAddress("address-x", "198.51.100.9", B, labels={}))
+
+
+def add_unlabelled_disk(yc: FakeYc) -> None:
+    yc.disks.append(FakeDisk("disk-x", labels={}))
+
+
+@pytest.mark.parametrize(
+    "leftover",
+    [
+        pytest.param(add_unlabelled_address, id="address"),
+        pytest.param(add_unlabelled_disk, id="disk"),
+    ],
+)
+def test_unlabelled_leftovers_stop_the_creation(
+    world: World, leftover: Callable[[FakeYc], None]
+) -> None:
+    leftover(world.yc)
+
+    with pytest.raises(
+        ForeignResourceError, match="without the label managed-by=yc-vpn"
+    ):
+        _ = world.deployment.up(UpRequest(store=KEYCHAIN))
+
+    assert world.yc.mutations() == []
+
+
+def up_with_keychain(deployment: Deployment) -> None:
+    _ = deployment.up(UpRequest(store=KEYCHAIN))
+
+
+def stop(deployment: Deployment) -> None:
+    deployment.stop()
+
+
+def plan_destroy(deployment: Deployment) -> None:
+    _ = deployment.destroy_plan()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(up_with_keychain, id="up"),
+        pytest.param(stop, id="stop"),
+        pytest.param(plan_destroy, id="destroy"),
+    ],
+)
+def test_an_unlabelled_instance_is_left_alone(
+    world: World, command: Callable[[Deployment], None]
+) -> None:
+    world.yc.instances.append(FakeInstance("instance-x", A, "RUNNING", labels={}))
+
+    with pytest.raises(ForeignResourceError, match="instance named yc-vpn exists"):
+        command(world.deployment)
+
+    assert world.yc.mutations() == []
+
+
+@pytest.mark.parametrize(
+    ("foreign", "kind"),
+    [
+        pytest.param(add_unlabelled_address, "static IP", id="address"),
+        pytest.param(add_unlabelled_disk, "disk", id="disk"),
+    ],
+)
+def test_destroy_leaves_an_unlabelled_address_or_disk_alone(
+    world: World, foreign: Callable[[FakeYc], None], kind: str
+) -> None:
+    foreign(world.yc)
+
+    with pytest.raises(ForeignResourceError, match=f"a {kind} named yc-vpn"):
+        _ = world.deployment.destroy_plan()
+
+    assert world.yc.mutations() == []
+
+
+def test_instance_create_asks_for_the_small_preemptible_vm(world: World) -> None:
+    _ = world.deployment.up(UpRequest(store=KEYCHAIN))
+
+    [create] = [
+        call for call in world.yc.calls if call[:3] == ("compute", "instance", "create")
+    ]
+    [address] = world.yc.addresses
+    assert "--preemptible" in create
+    assert option(create, "--platform") == "standard-v3"
+    assert option(create, "--cores") == "2"
+    assert option(create, "--core-fraction") == "20"
+    assert option(create, "--memory") == "1"
+    assert {
+        "size=10",
+        "image-folder-id=standard-images",
+        "image-family=ubuntu-2604-lts",
+        "auto-delete=true",
+    } <= set(option(create, "--create-boot-disk").split(","))
+    assert f"nat-address={address.ip}" in option(create, "--network-interface").split(
+        ","
+    )
+    assert option(create, "--labels") == "managed-by=yc-vpn"
+    user_data = Path(option(create, "--metadata-from-file").removeprefix("user-data="))
+    assert world.yc.user_data_modes == [0o600]
+    assert not user_data.exists()
+
+
+def test_up_with_more_qr_codes_than_clients_changes_nothing(world: World) -> None:
+    with pytest.raises(YcVpnError, match="--qr 4 is outside 0-3"):
+        _ = world.deployment.up(UpRequest(store=KEYCHAIN, qr_codes=4))
+
+    assert world.yc.mutations() == []
+    assert world.stores.saved == []
+
+
+def test_up_of_a_stopped_server_with_more_qr_codes_than_clients_starts_nothing(
+    world: World,
+) -> None:
+    _ = deploy_existing(world, "STOPPED")
+
+    with pytest.raises(YcVpnError, match="--qr 4 is outside 0-3"):
+        _ = world.deployment.up(UpRequest(qr_codes=4))
+
+    assert world.yc.mutations() == []
+
+
+def test_an_absent_default_ssh_key_is_skipped_with_a_note(
+    world: World, tmp_path: Path
+) -> None:
+    key = tmp_path / "id_ed25519.pub"
+
+    _ = world.deployment.up(UpRequest(store=KEYCHAIN, ssh_key=key))
+
+    [user_data] = world.yc.user_data
+    assert f"no SSH public key at {key}; the server gets no SSH user" in world.said
+    assert "users" not in user_data_document(user_data)
+
+
+def test_an_explicit_ssh_key_that_is_missing_raises(
+    world: World, tmp_path: Path
+) -> None:
+    request = UpRequest(
+        store=KEYCHAIN, ssh_key=tmp_path / "missing.pub", ssh_key_optional=False
+    )
+
+    with pytest.raises(YcVpnError, match="cannot read SSH public key"):
+        _ = world.deployment.up(request)
+
+    assert world.yc.mutations() == []
+
+
+def test_an_ssh_key_file_of_two_lines_raises(world: World, tmp_path: Path) -> None:
+    key = tmp_path / "keys.pub"
+    _ = key.write_text(
+        "ssh-ed25519 AAAAone user@one\nssh-ed25519 AAAAtwo user@two\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(YcVpnError, match="does not hold a single OpenSSH public key"):
+        _ = world.deployment.up(UpRequest(store=KEYCHAIN, ssh_key=key))
+
+    assert world.yc.mutations() == []
