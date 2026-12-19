@@ -392,6 +392,27 @@ def test_a_file_that_repeats_a_key_is_refused(
         _ = store.load()
 
 
+def test_a_repeated_key_nested_in_the_settings_is_refused_naming_the_key(
+    tmp_path: Path,
+) -> None:
+    store = ConfigStore(tmp_path / "yc-vpn")
+    valid = json.dumps(document())
+    original = '"dns": "77.88.8.8"'
+    assert original in valid
+    store.directory.mkdir(parents=True)
+    _ = store.path.write_text(
+        valid.replace(original, '"dns": "1.1.1.1", "dns": "77.88.8.8"'),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError) as caught:
+        _ = store.load()
+
+    message = str(caught.value)
+    assert message.startswith(f"{store.path} is not valid JSON: ")
+    assert "'dns'" in message
+
+
 @pytest.mark.parametrize("version", [0, 3], ids=str)
 def test_another_small_version_is_named_as_unsupported(
     tmp_path: Path, version: int

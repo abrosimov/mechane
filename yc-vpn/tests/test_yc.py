@@ -73,6 +73,15 @@ def test_run_json_on_output_that_is_not_json_raises(
         _ = YcCli(yc).run_json(["compute", "zone", "list"], timeout=10)
 
 
+def test_run_json_on_an_object_that_repeats_a_key_raises(
+    install: Callable[[str, str], Path],
+) -> None:
+    yc = install("yc", """echo '{"id": "a", "id": "b"}'\n""")
+
+    with pytest.raises(YcError, match="printed invalid JSON"):
+        _ = YcCli(yc).run_json(["compute", "zone", "list"], timeout=10)
+
+
 def test_from_path_without_yc_names_it() -> None:
     with pytest.raises(YcVpnError, match="`yc` is not on PATH"):
         _ = YcCli.from_path()

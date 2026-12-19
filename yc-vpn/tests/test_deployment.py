@@ -35,7 +35,6 @@ from mechane_yc_vpn.deployment import (
     load_client_config,
     move_keys,
     resolve_store,
-    store_flags,
 )
 from mechane_yc_vpn.errors import YcVpnError
 from mechane_yc_vpn.settings import Settings, SettingsOverrides
@@ -1344,6 +1343,25 @@ def test_an_ssh_key_with_a_dollar_leaves_the_key_config_and_leftovers_untouched(
     assert [disk.disk_id for disk in world.yc.disks] == ["disk-left"]
 
 
+def test_up_on_a_stopped_server_wakes_it_whatever_the_ssh_key_file_holds(
+    world: World, tmp_path: Path
+) -> None:
+    instance = deploy_existing(world, "STOPPED")
+    key = tmp_path / "id_ed25519.pub"
+    _ = key.write_text(
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyOnly me$HOME@laptop\n",
+        encoding="utf-8",
+    )
+
+    result = world.deployment.up(UpRequest(ssh_key=key))
+
+    assert world.yc.mutations() == [
+        ("compute", "instance", "start", "--id", instance.instance_id)
+    ]
+    assert world.yc.user_data == []
+    assert result.endpoint == f"{INSTANCE_IP}:43517"
+
+
 @pytest.mark.parametrize("with_key", [False, True], ids=["no key", "key"])
 def test_the_user_data_sent_to_yc_has_no_dollar(
     world: World, tmp_path: Path, *, with_key: bool
@@ -1889,20 +1907,40 @@ def test_move_keys_whose_old_copy_cannot_be_deleted_fails_after_the_switch(
     assert_no_master_key(world, message)
 
 
-@pytest.mark.parametrize(
-    ("choice", "flags"),
-    [
-        (KEYCHAIN, "--store keychain"),
-        (KEYRING, "--store keyring"),
-        (OPENBAO, MOVE_FLAGS),
-        (
-            StoreChoice("openbao", "kv", "vpn/keys"),
-            "--store openbao --openbao-mount kv --openbao-path vpn/keys",
-        ),
-    ],
-    ids=["keychain", "keyring", "openbao defaults", "openbao custom"],
-)
-def test_store_flags_spell_the_options_that_select_the_store(
-    choice: StoreChoice, flags: str
+STORE_FLAGS = [
+    pytest.param(KEYCHAIN, "--store keychain", id="keychain"),
+    pytest.param(KEYRING, "--store keyring", id="keyring"),
+    pytest.param(OPENBAO, MOVE_FLAGS, id="openbao defaults"),
+    pytest.param(
+        StoreChoice("openbao", "kv", "vpn/keys"),
+        "--store openbao --openbao-mount kv --openbao-path vpn/keys",
+        id="openbao custom",
+    ),
+]
+
+
+@pytest.mark.parametrize(("requested", "flags"), STORE_FLAGS)
+def test_resolve_store_refusal_spells_the_flags_that_select_the_requested_store(
+    requested: StoreChoice, flags: str
 ) -> None:
-    assert store_flags(choice) == flags
+    remembered = StoreChoice("openbao", "elsewhere", "path")
+
+    with pytest.raises(YcVpnError) as caught:
+        _ = resolve_store(remembered, requested)
+
+    assert f"move them there with `yc-vpn move-keys {flags}`, or run" in str(
+        caught.value
+    )
+
+
+@pytest.mark.parametrize(("target", "flags"), STORE_FLAGS)
+def test_move_keys_config_save_failure_spells_the_flags_that_select_the_target(
+    move_world: Callable[[StoreChoice], MoveWorld], target: StoreChoice, flags: str
+) -> None:
+    world = move_world(StoreChoice("openbao", "elsewhere", "path"))
+    world.configs.failure = ConfigError("cannot write config.json: disk full")
+
+    with pytest.raises(YcVpnError) as caught:
+        world.move(target)
+
+    assert str(caught.value).endswith(f"run `yc-vpn move-keys {flags}` again")

@@ -702,6 +702,18 @@ def test_openbao_load_of_a_body_that_repeats_the_key_refuses_it_without_either_v
     assert other not in str(caught.value)
 
 
+def test_openbao_error_body_that_repeats_errors_shows_the_trimmed_body(
+    bao: FakeBao, pki: Pki, home_dir: Path
+) -> None:
+    body = '{"errors": ["permission denied"], "errors": ["token expired"]}'
+    bao.responses["GET", DATA_PATH] = (403, f"\n{body}\n")
+
+    with pytest.raises(StoreError) as caught:
+        _ = bao_store(bao, pki, home_dir).load()
+
+    assert str(caught.value).endswith(f"HTTP 403: {body}")
+
+
 @pytest.mark.parametrize(
     "body",
     [

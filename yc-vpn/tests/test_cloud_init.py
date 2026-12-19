@@ -392,6 +392,13 @@ def test_a_finished_boot_never_lacks_the_report_printed_two_seconds_before_it() 
     assert not finished_without_report
 
 
+def test_a_report_with_an_overflowing_epoch_does_not_hide_a_later_final_line() -> None:
+    output = BANNER + "yc-vpn ready at 99999999999999999999\n" + finished()
+
+    assert boot_report(output, FINISHED_AT) is None
+    assert boot_finished(output, FINISHED_AT)
+
+
 def test_a_stale_final_line_does_not_hide_a_fresh_one_of_the_same_boot() -> None:
     stale = finished("Sat, 19 Dec 2026 16:00:00 +0000")
 
