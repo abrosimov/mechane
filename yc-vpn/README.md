@@ -69,6 +69,7 @@ yc-vpn status
 yc-vpn stop
 yc-vpn qr N [--text]
 yc-vpn conf N [--output PATH]
+yc-vpn export N
 yc-vpn move-keys --store keychain|openbao|keyring [--openbao-mount M] [--openbao-path P]
 yc-vpn destroy [--yes]
 ```
@@ -95,6 +96,8 @@ yc-vpn destroy [--yes]
   Tunnel(s) from File**) and then delete it, because it holds the client's
   private key. Like `qr`, it never calls the cloud. `yc-vpn` writes a client
   config to disk only here.
+- `export N` prints client N's config, the same text as `qr N --text`, for
+  scripts that install the tunnel; see [Automation](#automation).
 - `move-keys --store S` moves the master key to another secret store; see
   [Moving the keys](#moving-the-keys). Like `qr`, it never calls the cloud.
 - `destroy` lists what it will delete (instance, disk, static IP, the master
@@ -179,6 +182,29 @@ from the old store by hand.
 Both stores are reached with the same environment, so moving between two
 OpenBao servers in one step is not possible; between two paths or mounts of
 the same server it is.
+
+### Automation
+
+`export N` is the command for provisioning tools that keep a client's tunnel
+in step with the deployment, for example writing it for `wg-quick` on every
+run. It asks nothing and does not need a terminal, though the key store may
+still show its own unlock dialog, as a locked login keychain does. Its exit
+status says what to do with the tunnel:
+
+| Exit | Meaning | stdout | stderr |
+|---|---|---|---|
+| `0` | a deployment is configured locally and the instance `yc-vpn` exists in the cloud, in any state (a stopped VM still exists) | client N's config, the same text as `qr N --text` | nothing |
+| `3` | there is nothing to connect to: no `config.json`, or no instance `yc-vpn` in the cloud | nothing | one line, `yc-vpn: nothing to connect to: ` and which of the two |
+| `1` | the state could not be determined: `yc` missing, not logged in or without a folder, a network failure, an unusable `config.json`, N outside 1 to the number of clients, a key store that cannot be read, or an instance `yc-vpn` without the label `managed-by=yc-vpn` | nothing | `yc-vpn: error: ` and the reason |
+
+Install the printed config on `0`, remove the tunnel on `3`, and leave it as
+it is on any other status, which also covers `2` for a malformed command line
+and `130` for an interrupt. Comparing the printed config with the installed
+one tells whether the keys or the IP changed. Without `config.json`, `export`
+exits `3` without running `yc`. Its only cloud calls are `yc config get
+folder-id` and `yc compute instance list`, which change nothing. The config
+holds the client's private key and is written to stdout only, never to the
+command line or stderr; keep it out of logs.
 
 ### Zones
 

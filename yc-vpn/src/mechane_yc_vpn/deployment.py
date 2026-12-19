@@ -230,10 +230,14 @@ def move_keys(
     )
 
 
-def client_config(config: Config, keys: wireguard.Keys, number: int) -> str:
-    if not 1 <= number <= config.settings.clients:
-        msg = f"client {number} is outside 1-{config.settings.clients}"
+def _check_client_number(settings: Settings, number: int) -> None:
+    if not 1 <= number <= settings.clients:
+        msg = f"client {number} is outside 1-{settings.clients}"
         raise YcVpnError(msg)
+
+
+def client_config(config: Config, keys: wireguard.Keys, number: int) -> str:
+    _check_client_number(config.settings, number)
     if config.endpoint_ip is None:
         msg = "the server's IP is not known yet; run `yc-vpn up` first"
         raise YcVpnError(msg)
@@ -246,16 +250,42 @@ def client_config(config: Config, keys: wireguard.Keys, number: int) -> str:
     )
 
 
-def load_client_config(
-    config_store: ConfigStore, open_store: OpenStore, number: int
-) -> str:
-    config = _load_config(config_store)
+def _stored_client_config(config: Config, open_store: OpenStore, number: int) -> str:
     master_key = open_store(config.store).load()
     if master_key is None:
         msg = f"{config.store.describe()} holds no yc-vpn master key"
         raise YcVpnError(msg)
     keys = wireguard.derive_keys(master_key, config.settings.clients)
     return client_config(config, keys, number)
+
+
+def load_client_config(
+    config_store: ConfigStore, open_store: OpenStore, number: int
+) -> str:
+    return _stored_client_config(_load_config(config_store), open_store, number)
+
+
+@dataclass(frozen=True)
+class NoDeployment:
+    reason: str
+
+
+def export_client_config(
+    config_store: ConfigStore,
+    open_store: OpenStore,
+    connect: Callable[[], Cloud],
+    number: int,
+) -> str | NoDeployment:
+    config = config_store.load()
+    if config is None:
+        return NoDeployment(f"no deployment is configured in {config_store.directory}")
+    _check_client_number(config.settings, number)
+    instance = connect().instance()
+    if instance is None:
+        return NoDeployment(f"no instance named {NAME} exists in the cloud")
+    if not is_managed(instance.labels):
+        raise ForeignResourceError(INSTANCE)
+    return _stored_client_config(config, open_store, number)
 
 
 def _utc_now() -> datetime:

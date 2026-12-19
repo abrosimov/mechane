@@ -1,4 +1,9 @@
-"""The ``yc-vpn`` command line: up, status, stop, qr, conf, move-keys and destroy."""
+"""The ``yc-vpn`` command line: up, status, stop, qr, conf, export, move-keys, destroy.
+
+``export`` is for automation: its exit status tells a config to install (0)
+from nothing to connect to (``EXIT_NO_DEPLOYMENT``) and from a state that could
+not be determined (``EXIT_ERROR``), and only the config reaches stdout.
+"""
 
 import argparse
 import os
@@ -15,9 +20,11 @@ from mechane_yc_vpn.deployment import (
     Deployment,
     DestroyPlan,
     Environment,
+    NoDeployment,
     StoreChoiceRequiredError,
     UpRequest,
     UpResult,
+    export_client_config,
     load_client_config,
     move_keys,
 )
@@ -45,7 +52,9 @@ from mechane_yc_vpn.yc import YcCli
 from mechane_yc_vpn.zones import DEFAULT_ZONES
 
 DEFAULT_SSH_KEY: Final = Path("~/.ssh/id_ed25519.pub")
+EXIT_OK: Final = 0
 EXIT_ERROR: Final = 1
+EXIT_NO_DEPLOYMENT: Final = 3
 EXIT_INTERRUPTED: Final = 130
 _YES: Final = frozenset({"y", "yes"})
 _PRIVATE_FILE_MODE: Final = 0o600
@@ -233,6 +242,30 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    export = commands.add_parser(
+        "export",
+        help=(
+            "for automation: print client N's config text when the instance "
+            "exists; asks nothing"
+        ),
+        description=(
+            "Print client N's WireGuard config, the text of `qr N --text`, when "
+            "a deployment is configured locally and the instance exists in the "
+            "cloud in any state. The cloud is only read. Only the config goes to "
+            "stdout."
+        ),
+        epilog=(
+            f"exit status: {EXIT_OK} the config was printed; {EXIT_NO_DEPLOYMENT} "
+            "there is nothing to connect to (no local deployment, or no yc-vpn "
+            "instance in the cloud), stdout is empty and stderr says which; "
+            f"{EXIT_ERROR} the state could not be determined (yc missing or not "
+            "logged in, the network, an unusable config, N outside the clients, "
+            "an unreadable key store), so a tunnel installed earlier is best left "
+            "as it is"
+        ),
+    )
+    _ = export.add_argument("number", type=_whole_number, metavar="N")
+
     move = commands.add_parser(
         "move-keys",
         help="move the keys to another store, keeping the VM; without the cloud",
@@ -384,6 +417,28 @@ def _conf(arguments: Arguments) -> None:
     )
 
 
+def _connect() -> Cloud:
+    cloud = Cloud(YcCli.from_path())
+    _ = cloud.folder_id()
+    return cloud
+
+
+def _export(arguments: Arguments) -> int:
+    exported = export_client_config(
+        ConfigStore(default_config_directory()),
+        open_store,
+        _connect,
+        arguments.number,
+    )
+    match exported:
+        case NoDeployment(reason=reason):
+            print(f"yc-vpn: nothing to connect to: {reason}", file=sys.stderr)
+            return EXIT_NO_DEPLOYMENT
+        case str() as config:
+            print(config, end="")
+            return EXIT_OK
+
+
 def _confirm_destroy(plan: DestroyPlan, ask: Callable[[str], str]) -> bool:
     print("this deletes:")
     for line in plan.describe():
@@ -401,22 +456,27 @@ def _move_keys(target: StoreChoice | None) -> None:
     move_keys(ConfigStore(default_config_directory()), open_store, target, print)
 
 
-def _run(arguments: Arguments) -> None:
-    if arguments.command == "qr":
-        _qr(arguments)
-        return
-    if arguments.command == "conf":
-        _conf(arguments)
-        return
-    requested = _requested_store(arguments)
-    if arguments.command == "move-keys":
-        _move_keys(requested)
-        return
-    cloud = Cloud(YcCli.from_path())
-    _ = cloud.folder_id()
+def _run(arguments: Arguments) -> int:
+    match arguments.command:
+        case "qr":
+            _qr(arguments)
+        case "conf":
+            _conf(arguments)
+        case "export":
+            return _export(arguments)
+        case _:
+            requested = _requested_store(arguments)
+            if arguments.command == "move-keys":
+                _move_keys(requested)
+            else:
+                _run_deployment(arguments, requested)
+    return EXIT_OK
+
+
+def _run_deployment(arguments: Arguments, requested: StoreChoice | None) -> None:
     deployment = Deployment(
         Environment(
-            cloud=cloud,
+            cloud=_connect(),
             configs=ConfigStore(default_config_directory()),
             open_store=open_store,
             say=print,
@@ -445,11 +505,10 @@ def _run(arguments: Arguments) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = build_parser().parse_args(argv, namespace=Arguments())
     try:
-        _run(arguments)
+        return _run(arguments)
     except YcVpnError as err:
         print(f"yc-vpn: error: {err}", file=sys.stderr)
         return EXIT_ERROR
     except KeyboardInterrupt:
         print("yc-vpn: interrupted", file=sys.stderr)
         return EXIT_INTERRUPTED
-    return 0
