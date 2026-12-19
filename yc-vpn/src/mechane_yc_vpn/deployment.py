@@ -79,7 +79,7 @@ class ZoneRejectedError(YcVpnError):
 class ForeignResourceError(YcVpnError):
     def __init__(self, kind: str) -> None:
         super().__init__(
-            f"a {kind} named {NAME} exists without the label managed-by={NAME}; "
+            f"the {kind} named {NAME} exists without the label managed-by={NAME}; "
             "yc-vpn did not create it and leaves it alone. Rename or delete it"
         )
 
