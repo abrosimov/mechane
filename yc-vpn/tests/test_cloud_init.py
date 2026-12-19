@@ -16,7 +16,7 @@ from mechane_yc_vpn.cloud_init import (
     boot_report,
     render_user_data,
 )
-from mechane_yc_vpn.yc import JsonValue
+from mechane_yc_vpn.messages import JsonValue
 
 HEADER = "#cloud-config\n"
 WIREGUARD_CONFIG = "[Interface]\nPrivateKey = server-key\n"

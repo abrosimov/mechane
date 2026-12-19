@@ -6,6 +6,7 @@ from ipaddress import IPv4Network
 
 import pytest
 
+from mechane_yc_vpn.messages import JsonValue
 from mechane_yc_vpn.resources import (
     Address,
     Disk,
@@ -25,7 +26,6 @@ from mechane_yc_vpn.resources import (
     parse_subnet,
     parse_zone,
 )
-from mechane_yc_vpn.yc import JsonValue
 
 
 def test_instance_nat_address_comes_from_the_first_interface() -> None:

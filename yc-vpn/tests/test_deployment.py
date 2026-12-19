@@ -37,10 +37,11 @@ from mechane_yc_vpn.deployment import (
     resolve_store,
 )
 from mechane_yc_vpn.errors import YcVpnError
+from mechane_yc_vpn.messages import JsonValue
 from mechane_yc_vpn.settings import Settings, SettingsOverrides
 from mechane_yc_vpn.stores import SecretStore, StoreChoice, StoreError
 from mechane_yc_vpn.wireguard import derive_keys
-from mechane_yc_vpn.yc import JsonValue, YcError, YcFailure
+from mechane_yc_vpn.yc import YcError, YcFailure
 from mechane_yc_vpn.zones import DEFAULT_ZONES
 
 A, D, E, B = DEFAULT_ZONES

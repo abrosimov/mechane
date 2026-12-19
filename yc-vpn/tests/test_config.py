@@ -12,9 +12,9 @@ from mechane_yc_vpn.config import (
     ConfigStore,
     default_config_directory,
 )
+from mechane_yc_vpn.messages import JsonValue
 from mechane_yc_vpn.settings import Settings
 from mechane_yc_vpn.stores import StoreChoice
-from mechane_yc_vpn.yc import JsonValue
 
 
 @pytest.mark.parametrize(

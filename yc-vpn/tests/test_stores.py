@@ -30,6 +30,7 @@ from cryptography.hazmat.primitives.serialization import (
 )
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
+from mechane_yc_vpn.messages import JsonValue
 from mechane_yc_vpn.stores import (
     CommandResult,
     KeychainStore,
@@ -42,7 +43,6 @@ from mechane_yc_vpn.stores import (
     openbao_connection,
     parse_openbao_secret,
 )
-from mechane_yc_vpn.yc import JsonValue
 
 MASTER = base64.b64encode(bytes(range(32))).decode()
 LOCKED = "security: SecKeychainItemAdd: User interaction is not allowed."
