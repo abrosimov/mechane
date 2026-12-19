@@ -68,6 +68,7 @@ yc-vpn up [--store keychain|openbao|keyring] [--openbao-mount M] [--openbao-path
 yc-vpn status
 yc-vpn stop
 yc-vpn qr N [--text]
+yc-vpn conf N [--output PATH]
 yc-vpn move-keys --store keychain|openbao|keyring [--openbao-mount M] [--openbao-path P]
 yc-vpn destroy [--yes]
 ```
@@ -76,15 +77,24 @@ yc-vpn destroy [--yes]
   reports, for the current boot, that WireGuard is up; when the instance is
   already running it still waits for that report. When no instance exists it
   creates everything first. `--qr N` prints the first N client configs as QR
-  codes for phones.
+  codes for phones. It ends with a line naming `conf N` and `qr N` for getting
+  a client config later.
 - `status` shows the instance state and zone, the static IP, the settings and
   where the keys are kept.
 - `stop` stops the instance now instead of waiting for the idle power-off.
-- `qr N` prints client N's config as a QR code; `qr N --text` prints the
-  WireGuard config itself, for example `yc-vpn qr 2 --text > yc-vpn-2.conf`.
-  It reads the remembered settings and the key store only and never calls the
-  cloud. Client configs are never written to disk by `yc-vpn`; a file you
-  redirect them into holds a private key, so keep it private.
+- `qr N` prints client N's config as a QR code, for the WireGuard app on a
+  phone; `qr N --text` prints the WireGuard config itself. It reads the
+  remembered settings and the key store only and never calls the cloud.
+- `conf N` writes client N's config, the same text as `qr N --text`, to a new
+  file for the WireGuard app on a desktop, which names the tunnel after the
+  file: `yc-vpn.conf` for client 1 and `yc-vpn-N.conf` for client N, in the
+  current directory, or the file given with `--output PATH`. The file is
+  created with mode `0600`, so it is never readable by others; `conf` refuses
+  to replace an existing file and does not create a missing directory. It
+  prints the file's path; import the file in WireGuard (on macOS, **Import
+  Tunnel(s) from File**) and then delete it, because it holds the client's
+  private key. Like `qr`, it never calls the cloud. `yc-vpn` writes a client
+  config to disk only here.
 - `move-keys --store S` moves the master key to another secret store; see
   [Moving the keys](#moving-the-keys). Like `qr`, it never calls the cloud.
 - `destroy` lists what it will delete (instance, disk, static IP, the master

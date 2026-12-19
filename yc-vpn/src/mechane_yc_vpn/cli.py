@@ -1,6 +1,7 @@
-"""The ``yc-vpn`` command line: up, status, stop, qr, move-keys and destroy."""
+"""The ``yc-vpn`` command line: up, status, stop, qr, conf, move-keys and destroy."""
 
 import argparse
+import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -47,6 +48,7 @@ DEFAULT_SSH_KEY: Final = Path("~/.ssh/id_ed25519.pub")
 EXIT_ERROR: Final = 1
 EXIT_INTERRUPTED: Final = 130
 _YES: Final = frozenset({"y", "yes"})
+_PRIVATE_FILE_MODE: Final = 0o600
 
 
 class Arguments(argparse.Namespace):
@@ -64,6 +66,7 @@ class Arguments(argparse.Namespace):
     openbao_path: str | None = None
     number: int = 0
     text: bool = False
+    output: Path | None = None
     yes: bool = False
 
 
@@ -211,6 +214,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="print the WireGuard config text instead of a QR code",
     )
 
+    conf = commands.add_parser(
+        "conf",
+        help=(
+            "write client N's config to a new file to import in WireGuard, "
+            "without the cloud"
+        ),
+    )
+    _ = conf.add_argument("number", type=_whole_number, metavar="N")
+    _ = conf.add_argument(
+        "--output",
+        type=Path,
+        metavar="PATH",
+        help=(
+            "the file to create, in an existing directory; WireGuard names the "
+            "tunnel after it (default: yc-vpn.conf for client 1, yc-vpn-N.conf "
+            "for client N, in the current directory)"
+        ),
+    )
+
     move = commands.add_parser(
         "move-keys",
         help="move the keys to another store, keeping the VM; without the cloud",
@@ -285,8 +307,9 @@ def _print_up_result(result: UpResult) -> None:
         print(f"\nclient {number}:")
         _print_qr(config)
     print(
-        f"client configs: `yc-vpn qr N` for a QR code, `yc-vpn qr N --text` for "
-        f"the file, N from 1 to {result.clients}"
+        f"client configs: `yc-vpn conf N` writes a file to import in WireGuard on "
+        f"a desktop, `yc-vpn qr N` shows a QR code for a phone, N from 1 to "
+        f"{result.clients}"
     )
 
 
@@ -311,6 +334,56 @@ def _qr(arguments: Arguments) -> None:
         _print_qr(config)
 
 
+def _default_conf_path(number: int) -> Path:
+    if number == 1:
+        return Path("yc-vpn.conf")
+    return Path(f"yc-vpn-{number}.conf")
+
+
+def _create_private_file(path: Path, content: str) -> None:
+    try:
+        descriptor = os.open(
+            path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _PRIVATE_FILE_MODE
+        )
+    except FileExistsError as err:
+        msg = f"{path} already exists; delete it or choose another file with --output"
+        raise YcVpnError(msg) from err
+    except FileNotFoundError as err:
+        msg = f"cannot create {path}: the directory {path.parent} does not exist"
+        raise YcVpnError(msg) from err
+    except OSError as err:
+        msg = f"cannot create {path}: {err}"
+        raise YcVpnError(msg) from err
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            # The umask can only narrow the mode os.open was given; pin it exactly.
+            os.fchmod(stream.fileno(), _PRIVATE_FILE_MODE)
+            _ = stream.write(content)
+    except OSError as err:
+        path.unlink(missing_ok=True)
+        msg = f"cannot write {path}: {err}"
+        raise YcVpnError(msg) from err
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _conf(arguments: Arguments) -> None:
+    config = load_client_config(
+        ConfigStore(default_config_directory()), open_store, arguments.number
+    )
+    output = arguments.output
+    path = (
+        _default_conf_path(arguments.number) if output is None else output
+    ).expanduser()
+    _create_private_file(path, config)
+    print(f"wrote client {arguments.number}'s config to {path.absolute()}")
+    print(
+        "next: import it in WireGuard (Import Tunnel(s) from File), then delete "
+        "the file, because it holds the client's private key"
+    )
+
+
 def _confirm_destroy(plan: DestroyPlan, ask: Callable[[str], str]) -> bool:
     print("this deletes:")
     for line in plan.describe():
@@ -331,6 +404,9 @@ def _move_keys(target: StoreChoice | None) -> None:
 def _run(arguments: Arguments) -> None:
     if arguments.command == "qr":
         _qr(arguments)
+        return
+    if arguments.command == "conf":
+        _conf(arguments)
         return
     requested = _requested_store(arguments)
     if arguments.command == "move-keys":
