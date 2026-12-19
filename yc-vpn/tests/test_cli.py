@@ -1,19 +1,23 @@
-"""The command line: argument parsing, the store prompt, qr, move-keys and destroy.
+"""The command line: argument parsing, the store prompt, qr, conf, move-keys, destroy.
 
 ``main`` runs with HOME and PATH in the test's temporary directory. Where a
 command reaches the cloud, a stand-in ``yc`` on PATH answers the folder lookup
 and ``Deployment`` is replaced by a double that records what it is asked.
 ``move-keys`` runs against in-memory secret stores, so no keychain, keyring or
-OpenBao is touched.
+OpenBao is touched. ``conf`` reads a saved config and a ``keyring`` stand-in on
+PATH, and writes only under the test's temporary directory.
 """
 
 import base64
+import errno
 import io
+import os
+import stat
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import override
+from typing import NoReturn, override
 
 import pytest
 
@@ -29,7 +33,7 @@ from mechane_yc_vpn.deployment import (
 from mechane_yc_vpn.resources import Instance
 from mechane_yc_vpn.settings import Settings
 from mechane_yc_vpn.stores import StoreChoice, StoreError
-from mechane_yc_vpn.wireguard import client_config, derive_keys
+from mechane_yc_vpn.wireguard import Keys, client_config, derive_keys
 
 MASTER = base64.b64encode(bytes(range(32))).decode()
 PROMPT = "where should yc-vpn keep its keys?"
@@ -478,3 +482,350 @@ def test_destroy_deletes_nothing_without_a_yes(
 
     assert deployment.destroyed == []
     assert capsys.readouterr().out.endswith("nothing deleted\n")
+
+
+ENDPOINT_IP = "203.0.113.7"
+PRIVATE_FILE_MODE = 0o600
+
+
+@dataclass(frozen=True)
+class SavedDeployment:
+    settings: Settings
+    keys: Keys
+
+    def config_for(self, number: int) -> str:
+        return client_config(
+            self.settings,
+            number,
+            self.keys.client_private_keys[number - 1],
+            self.keys.server_public_key,
+            ENDPOINT_IP,
+        )
+
+    def secrets_in(self, text: str) -> list[str]:
+        secrets = (MASTER, self.keys.server_private_key, *self.keys.client_private_keys)
+        return [secret for secret in secrets if secret in text]
+
+
+@pytest.fixture
+def saved_deployment(install: Callable[[str, str], Path]) -> SavedDeployment:
+    _ = install(
+        "keyring",
+        f'[ "$1" = get ] && [ "$2" = yc-vpn ] && echo {MASTER} && exit 0\nexit 1\n',
+    )
+    settings = Settings()
+    ConfigStore(default_config_directory()).save(
+        Config(StoreChoice("keyring"), settings, endpoint_ip=ENDPOINT_IP)
+    )
+    return SavedDeployment(settings, derive_keys(MASTER, settings.clients))
+
+
+@pytest.fixture
+def workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    directory = tmp_path / "work"
+    directory.mkdir()
+    monkeypatch.chdir(directory)
+    return directory
+
+
+@pytest.fixture
+def restrictive_umask() -> Iterator[None]:
+    previous = os.umask(0o277)
+    yield
+    _ = os.umask(previous)
+
+
+def mode_of(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+@pytest.mark.parametrize(
+    ("number", "name"),
+    [(1, "yc-vpn.conf"), (2, "yc-vpn-2.conf"), (3, "yc-vpn-3.conf")],
+)
+def test_conf_writes_the_client_config_to_the_default_name_in_the_current_directory(
+    saved_deployment: SavedDeployment,
+    workdir: Path,
+    capsys: pytest.CaptureFixture[str],
+    number: int,
+    name: str,
+) -> None:
+    assert cli.main(["conf", str(number)]) == 0
+
+    assert [path.name for path in workdir.iterdir()] == [name]
+    written = workdir / name
+    assert written.read_text(encoding="utf-8") == saved_deployment.config_for(number)
+    assert mode_of(written) == PRIVATE_FILE_MODE
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert saved_deployment.secrets_in(captured.out) == []
+
+
+def test_conf_gives_mode_0600_even_under_a_umask_that_would_narrow_it(
+    saved_deployment: SavedDeployment, restrictive_umask: None, tmp_path: Path
+) -> None:
+    _ = restrictive_umask
+    target = tmp_path / "a.conf"
+
+    assert cli.main(["conf", "1", "--output", str(target)]) == 0
+
+    assert mode_of(target) == PRIVATE_FILE_MODE
+    assert target.read_text(encoding="utf-8") == saved_deployment.config_for(1)
+
+
+def test_conf_with_output_writes_that_client_and_reports_the_absolute_path(
+    saved_deployment: SavedDeployment,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = tmp_path / "x.conf"
+
+    assert cli.main(["conf", "2", "--output", str(target)]) == 0
+
+    assert target.read_text(encoding="utf-8") == saved_deployment.config_for(2)
+    captured = capsys.readouterr()
+    first, second, *rest = captured.out.splitlines()
+    assert first == f"wrote client 2's config to {target}"
+    assert second.startswith("next: ")
+    assert rest == []
+    assert captured.err == ""
+    assert saved_deployment.secrets_in(captured.out) == []
+
+
+def test_conf_reports_a_relative_output_as_an_absolute_path(
+    saved_deployment: SavedDeployment,
+    workdir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(["conf", "1", "--output", "rel.conf"]) == 0
+
+    assert (workdir / "rel.conf").read_text(
+        encoding="utf-8"
+    ) == saved_deployment.config_for(1)
+    first = capsys.readouterr().out.splitlines()[0]
+    assert first == f"wrote client 1's config to {Path.cwd() / 'rel.conf'}"
+
+
+def test_conf_expands_a_tilde_in_output_to_the_home_directory(
+    saved_deployment: SavedDeployment,
+    home_dir: Path,
+    workdir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(["conf", "1", "--output", "~/x.conf"]) == 0
+
+    written = home_dir / "x.conf"
+    assert written.read_text(encoding="utf-8") == saved_deployment.config_for(1)
+    assert mode_of(written) == PRIVATE_FILE_MODE
+    assert list(workdir.iterdir()) == []
+    assert capsys.readouterr().out.splitlines()[0] == (
+        f"wrote client 1's config to {written}"
+    )
+
+
+@pytest.mark.usefixtures("saved_deployment")
+@pytest.mark.parametrize("target_content", [None, "old"], ids=["dangling", "live"])
+def test_conf_never_follows_a_symlink_at_the_output_path(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    target_content: str | None,
+) -> None:
+    link_target = tmp_path / "elsewhere.conf"
+    if target_content is not None:
+        _ = link_target.write_text(target_content, encoding="utf-8")
+    link = tmp_path / "link.conf"
+    link.symlink_to(link_target)
+
+    assert cli.main(["conf", "1", "--output", str(link)]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.err == (
+        f"yc-vpn: error: {link} already exists; "
+        "delete it or choose another file with --output\n"
+    )
+    assert captured.out == ""
+    assert link.is_symlink()
+    assert link_target.exists() is (target_content is not None)
+    if target_content is not None:
+        assert link_target.read_text(encoding="utf-8") == target_content
+
+
+def test_conf_refuses_to_overwrite_an_existing_file_and_leaves_it_untouched(
+    saved_deployment: SavedDeployment,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = tmp_path / "x.conf"
+    _ = target.write_text("old", encoding="utf-8")
+    target.chmod(0o644)
+
+    assert cli.main(["conf", "1", "--output", str(target)]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.err == (
+        f"yc-vpn: error: {target} already exists; "
+        "delete it or choose another file with --output\n"
+    )
+    assert captured.out == ""
+    assert target.read_text(encoding="utf-8") == "old"
+    assert mode_of(target) == 0o644
+    assert saved_deployment.secrets_in(captured.err) == []
+
+
+@pytest.mark.usefixtures("saved_deployment")
+def test_conf_refuses_an_existing_default_file_and_names_it_relatively(
+    workdir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _ = (workdir / "yc-vpn.conf").write_text("old", encoding="utf-8")
+
+    assert cli.main(["conf", "1"]) == 1
+
+    assert capsys.readouterr().err == (
+        "yc-vpn: error: yc-vpn.conf already exists; "
+        "delete it or choose another file with --output\n"
+    )
+    assert (workdir / "yc-vpn.conf").read_text(encoding="utf-8") == "old"
+
+
+@pytest.mark.usefixtures("saved_deployment")
+def test_conf_with_a_directory_as_output_creates_nothing_in_it(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    directory = tmp_path / "folder"
+    directory.mkdir()
+
+    assert cli.main(["conf", "1", "--output", str(directory)]) == 1
+
+    assert "already exists" in capsys.readouterr().err
+    assert list(directory.iterdir()) == []
+
+
+@pytest.mark.usefixtures("saved_deployment")
+def test_conf_into_a_missing_directory_fails_without_creating_it(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing = tmp_path / "missing"
+
+    assert cli.main(["conf", "1", "--output", str(missing / "x.conf")]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.err == (
+        f"yc-vpn: error: cannot create {missing / 'x.conf'}: "
+        f"the directory {missing} does not exist\n"
+    )
+    assert captured.out == ""
+    assert not missing.exists()
+
+
+@pytest.mark.usefixtures("saved_deployment")
+def test_conf_below_a_regular_file_reports_the_os_error_and_keeps_the_file(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    blocker = tmp_path / "blocker"
+    _ = blocker.write_text("data", encoding="utf-8")
+
+    assert cli.main(["conf", "1", "--output", str(blocker / "x.conf")]) == 1
+
+    error = capsys.readouterr().err
+    assert error.startswith(f"yc-vpn: error: cannot create {blocker / 'x.conf'}: ")
+    assert "does not exist" not in error
+    assert blocker.read_text(encoding="utf-8") == "data"
+
+
+def test_conf_removes_the_file_when_writing_it_fails(
+    saved_deployment: SavedDeployment,
+    workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fail(_descriptor: int, _mode: int, /) -> NoReturn:
+        raise OSError(errno.EIO, "input/output error")
+
+    monkeypatch.setattr(os, "fchmod", fail)
+
+    assert cli.main(["conf", "1"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.err.startswith("yc-vpn: error: cannot write yc-vpn.conf: ")
+    assert captured.out == ""
+    assert list(workdir.iterdir()) == []
+    assert saved_deployment.secrets_in(captured.err) == []
+
+
+@pytest.mark.usefixtures("saved_deployment")
+def test_conf_removes_the_file_when_interrupted_while_writing(
+    workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def interrupt(_descriptor: int, _mode: int, /) -> NoReturn:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "fchmod", interrupt)
+
+    assert cli.main(["conf", "1"]) == 130
+
+    assert capsys.readouterr().err == "yc-vpn: interrupted\n"
+    assert list(workdir.iterdir()) == []
+
+
+def test_conf_without_a_deployment_fails_before_looking_for_yc_or_creating_a_file(
+    workdir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "x.conf"
+
+    assert cli.main(["conf", "1", "--output", str(target)]) == 1
+
+    error = capsys.readouterr().err
+    assert error.startswith("yc-vpn: error: no deployment is configured in ")
+    assert "`yc`" not in error
+    assert list(workdir.iterdir()) == []
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("number", [0, Settings().clients + 1], ids=["zero", "above"])
+def test_conf_with_a_client_outside_the_range_creates_no_file(
+    saved_deployment: SavedDeployment,
+    workdir: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    number: int,
+) -> None:
+    target = tmp_path / "x.conf"
+
+    assert cli.main(["conf", str(number), "--output", str(target)]) == 1
+
+    clients = saved_deployment.settings.clients
+    assert capsys.readouterr().err == (
+        f"yc-vpn: error: client {number} is outside 1-{clients}\n"
+    )
+    assert list(workdir.iterdir()) == []
+    assert not target.exists()
+
+
+@pytest.mark.usefixtures("saved_deployment")
+@pytest.mark.parametrize("number", ["-1", "abc", "1.5"])
+def test_conf_with_a_client_that_is_not_a_whole_number_is_a_usage_error(
+    workdir: Path, number: str
+) -> None:
+    with pytest.raises(SystemExit) as caught:
+        _ = cli.main(["conf", number])
+
+    assert caught.value.code == 2
+    assert list(workdir.iterdir()) == []
+
+
+@pytest.mark.usefixtures("deployment")
+def test_up_points_at_conf_for_a_desktop_and_qr_for_a_phone(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(["up", "--store", "keyring"]) == 0
+
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert "`yc-vpn conf N`" in last
+    assert "`yc-vpn qr N`" in last
+    assert last.endswith("N from 1 to 3")
