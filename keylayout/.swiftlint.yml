@@ -53,7 +53,7 @@ custom_rules:
     name: No trapping calls
     regex: '\b(fatalError|precondition|preconditionFailure|dispatchPrecondition|assert|assertionFailure|abort|unsafeBitCast|assumeIsolated)\s*[({]'
     match_kinds: identifier
-    message: "Throw an error or return a fallback instead of stopping the process."
+    message: "Throw an error instead of stopping the process; return a fallback only when it is itself a correct answer."
     severity: error
 
   # Standard library calls that trap on input the type system lets through.
@@ -74,8 +74,8 @@ custom_rules:
     severity: error
 
   # Unsafe code lives in one bridge file per C API; strict memory safety makes
-  # it carry `unsafe` but does not say where, and flags neither
-  # `@unchecked Sendable` nor `nonisolated(unsafe)`.
+  # it carry `unsafe` (uses of `nonisolated(unsafe)` and `unowned(unsafe)`
+  # included) but does not say where, and does not flag `@unchecked Sendable`.
   unsafe_outside_bridge:
     name: Unsafe code outside the bridge
     regex: '\bunsafe\b|\bUnsafe\w*Pointer\b|\bwithUnsafe\w*\b|\bUnmanaged\b|nonisolated\s*\(\s*unsafe\s*\)|unowned\s*\(\s*unsafe\s*\)|@unchecked\s+Sendable'
@@ -84,7 +84,8 @@ custom_rules:
     message: "Move unsafe code into the C API's bridge file."
     severity: error
 
-  # A dangling unowned reference traps; weak makes the absence explicit.
+  # A dangling unowned reference traps and an unowned(unsafe) one is undefined
+  # behaviour; weak makes the absence explicit.
   no_unowned:
     name: No unowned references
     regex: '\bunowned\b'
