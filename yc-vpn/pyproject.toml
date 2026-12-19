@@ -1,0 +1,113 @@
+[project]
+name = "mechane-yc-vpn"
+version = "0.1.0"
+description = "A WireGuard VPN on one sleeping Yandex Cloud VM, created and woken on demand"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "cryptography==51.0.1",
+    "protobuf==7.37.1",
+    "segno==1.6.6",
+]
+
+[project.scripts]
+yc-vpn = "mechane_yc_vpn.cli:main"
+
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+# The code generators. hatch_build.py installs exactly these into the build
+# environment, so they stay exact pins rather than lower bounds.
+generate = [
+    "buf-bin==1.76.0",
+    "grpcio-tools==1.86.1",
+]
+dev = [
+    { include-group = "generate" },
+    # The build-system pin, so pyrefly checks hatch_build.py against the
+    # hatchling that runs it; change both together.
+    "hatchling==1.33.0",
+    "pyrefly>=1.5.3",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+    "types-protobuf>=7.37.0.20261218",
+]
+
+[tool.uv]
+# The inputs of generation and its output; a change to an input, or a deleted
+# gen/, rebuilds the editable install, and with it gen/, on the next uv sync or
+# uv run.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "hatch_build.py" },
+    { file = "buf.yaml" },
+    { file = "buf.gen.yaml" },
+    { file = "proto/**/*.proto" },
+    { dir = "gen" },
+]
+
+[tool.hatch.build]
+# Written by hatch_build.py and git-ignored, which would otherwise keep it out.
+artifacts = ["gen/"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mechane_yc_vpn", "gen/mechane"]
+
+[tool.hatch.build.hooks.custom]
+
+[tool.ruff]
+line-length = 88
+target-version = "py313"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+  # Repository policy: names and types are the documentation. Module
+  # docstrings, which carry the reasoning, stay required.
+  "D101", "D102", "D103", "D104", "D105", "D106", "D107",
+  # One of each mutually exclusive pydocstyle pair.
+  "D203", "D213",
+  # Both conflict with the formatter, which owns these decisions.
+  "COM812", "ISC001",
+  # This is a command-line program; stdout is its interface.
+  "T201",
+  # Every argv here is built from validated values and no shell is involved.
+  "S603",
+  # This repository carries no copyright headers in any language.
+  "CPY001",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# assert is how pytest states an expectation, and the numbers in an assertion
+# are the expectation rather than a magic constant.
+"tests/*.py" = ["S101", "PLR2004"]
+
+[tool.ruff.lint.isort]
+# mechane is the generated package in gen/; naming it keeps import order the
+# same whether or not gen/ exists yet.
+known-first-party = ["mechane", "mechane_yc_vpn"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers --import-mode=importlib"
+
+[tool.pyrefly]
+project-includes = ["src", "tests", "hatch_build.py"]
+search-path = ["src", "tests", "gen"]
+python-version = "3.13"
+preset = "all"
+check-unannotated-defs = true
+permissive-ignores = false
+strict-callable-subtyping = true
+strict-partial-subtyping = true
+spec-compliant-overloads = true
+
+[tool.pyrefly.errors]
+# Truthiness of a string or a sequence is the idiom this code is written in.
+implicit-bool = false
