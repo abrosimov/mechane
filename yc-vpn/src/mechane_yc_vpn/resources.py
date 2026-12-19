@@ -109,8 +109,8 @@ def parse_zone(value: JsonValue) -> Zone:
 
 def parse_instance(value: JsonValue) -> Instance:
     instance = _parse(value, resources_pb2.Instance(), "an instance")
-    if not (instance.id and instance.name and instance.zone_id and instance.status):
-        msg = "yc printed an instance without a string id, name, zone and status"
+    if not (instance.id and instance.zone_id and instance.status):
+        msg = "yc printed an instance without a string id, zone and status"
         raise YcOutputError(msg)
     return Instance(
         instance_id=instance.id,
@@ -131,8 +131,8 @@ def _first_nat_address(instance: resources_pb2.Instance) -> str | None:
 
 def parse_address(value: JsonValue) -> Address:
     address = _parse(value, resources_pb2.Address(), "an address")
-    if not (address.id and address.name):
-        msg = "yc printed an address without a string id and name"
+    if not address.id:
+        msg = "yc printed an address without a string id"
         raise YcOutputError(msg)
     external = address.external_ipv4_address
     return Address(
@@ -146,16 +146,16 @@ def parse_address(value: JsonValue) -> Address:
 
 def parse_disk(value: JsonValue) -> Disk:
     disk = _parse(value, resources_pb2.Disk(), "a disk")
-    if not (disk.id and disk.name):
-        msg = "yc printed a disk without a string id and name"
+    if not disk.id:
+        msg = "yc printed a disk without a string id"
         raise YcOutputError(msg)
     return Disk(disk_id=disk.id, name=disk.name, labels=dict(disk.labels))
 
 
 def parse_network(value: JsonValue) -> Network:
     network = _parse(value, resources_pb2.Network(), "a network")
-    if not (network.id and network.name):
-        msg = "yc printed a network without a string id and name"
+    if not network.id:
+        msg = "yc printed a network without a string id"
         raise YcOutputError(msg)
     return Network(network_id=network.id, name=network.name)
 
