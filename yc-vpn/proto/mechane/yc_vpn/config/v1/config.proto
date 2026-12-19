@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+// The remembered, non-secret part of a deployment: <config dir>/config.json.
+// The file is read and written only as protobuf JSON with the field names below.
+package mechane.yc_vpn.config.v1;
+
+// Every version of the file keeps the version in field 1 under this name, so
+// a reader parses this header first and then the message of that version.
+message ConfigHeader {
+  optional uint32 version = 1;
+}
+
+// Version 1 of the file.
+message Config {
+  uint32 version = 1;
+  Store store = 2;
+  Settings settings = 3;
+  optional string endpoint_ip = 4;
+}
+
+message Store {
+  // keychain, openbao or keyring.
+  string kind = 1;
+  // Set together, and only for openbao.
+  optional string mount = 2;
+  optional string path = 3;
+}
+
+// Every field is required; presence tells a zero from a missing value.
+message Settings {
+  optional int32 port = 1;
+  optional string network_prefix = 2;
+  optional int32 clients = 3;
+  optional string dns = 4;
+  optional int32 idle_timeout_seconds = 5;
+}

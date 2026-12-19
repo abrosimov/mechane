@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+// The cloud-config keys this tool writes into the server's user data.
+//
+// Names and shapes follow cloud-init's schema-cloud-config-v1.json; only the
+// keys written are declared. Field numbers keep the keys in the order the
+// document is printed.
+package mechane.yc_vpn.cloudinit.v1;
+
+import "google/protobuf/struct.proto";
+
+message CloudConfig {
+  optional bool package_update = 1;
+  repeated string packages = 2;
+  repeated WriteFile write_files = 3;
+  // Each command is an argv array, which only ListValue prints as a JSON array.
+  repeated google.protobuf.ListValue runcmd = 4;
+  optional bool ssh_pwauth = 5;
+  repeated User users = 6;
+}
+
+message WriteFile {
+  string path = 1;
+  string content = 2;
+  string owner = 3;
+  string permissions = 4;
+}
+
+message User {
+  string name = 1;
+  string shell = 2;
+  string sudo = 3;
+  repeated string ssh_authorized_keys = 4;
+}

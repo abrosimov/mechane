@@ -1,16 +1,23 @@
 """Typed records for the cloud resources this tool reads, parsed from yc JSON.
 
-yc prints protobuf messages as JSON: fields left at their default value (an
-empty label map, a zero usage) may be missing, and 64-bit integers may arrive as
-strings. The parsers accept both and reject any other shape with a message that
-names the resource.
+yc prints protobuf messages as JSON, so each object is parsed through the
+protobuf JSON mapping as the message of ``mechane.yc_vpn.yc.v1`` that mirrors
+it, and turned into a record here. A field left at its default value (an empty
+label map, a zero usage) may be missing from the JSON, and reads as that
+default. A list command prints a bare JSON array, which no message can stand
+for, so ``parse_list`` splits it and parses each item.
 """
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from ipaddress import IPv4Network
 
+from google.protobuf.json_format import ParseError
+from google.protobuf.message import Message
+
+from mechane.yc_vpn.yc.v1 import resources_pb2
 from mechane_yc_vpn.errors import YcVpnError
+from mechane_yc_vpn.messages import parse_object
 from mechane_yc_vpn.yc import JsonValue
 
 
@@ -84,203 +91,113 @@ def parse_list[T](
             raise YcOutputError(msg)
 
 
+def _parse[M: Message](value: JsonValue, message: M, what: str) -> M:
+    try:
+        return parse_object(value, message)
+    except ParseError as err:
+        name = message.DESCRIPTOR.name
+        msg = f"yc printed {what} that the {name} schema rejects: {err}"
+        raise YcOutputError(msg) from err
+
+
 def parse_zone(value: JsonValue) -> Zone:
-    match value:
-        case {"id": str(zone_id), "status": str(status)}:
-            return Zone(zone_id=zone_id, status=status)
-        case _:
-            msg = "yc printed a zone without a string id and status"
-            raise YcOutputError(msg)
+    zone = _parse(value, resources_pb2.Zone(), "a zone")
+    if not (zone.id and zone.status):
+        msg = "yc printed a zone without a string id and status"
+        raise YcOutputError(msg)
+    return Zone(zone_id=zone.id, status=zone.status)
 
 
 def parse_instance(value: JsonValue) -> Instance:
-    match value:
-        case {
-            "id": str(instance_id),
-            "name": str(name),
-            "zone_id": str(zone_id),
-            "status": str(status),
-            **rest,
-        }:
-            return Instance(
-                instance_id=instance_id,
-                name=name,
-                zone_id=zone_id,
-                status=status,
-                labels=parse_labels(rest.get("labels")),
-                nat_address=_first_nat_address(rest.get("network_interfaces")),
-            )
-        case _:
-            msg = "yc printed an instance without a string id, name, zone and status"
-            raise YcOutputError(msg)
+    instance = _parse(value, resources_pb2.Instance(), "an instance")
+    if not (instance.id and instance.name and instance.zone_id and instance.status):
+        msg = "yc printed an instance without a string id, name, zone and status"
+        raise YcOutputError(msg)
+    return Instance(
+        instance_id=instance.id,
+        name=instance.name,
+        zone_id=instance.zone_id,
+        status=instance.status,
+        labels=dict(instance.labels),
+        nat_address=_first_nat_address(instance),
+    )
 
 
-def _first_nat_address(value: JsonValue) -> str | None:
-    match value:
-        case [first, *_]:
-            return _interface_nat_address(first)
-        case _:
-            return None
-
-
-def _interface_nat_address(value: JsonValue) -> str | None:
-    match value:
-        case {"primary_v4_address": primary}:
-            return _one_to_one_nat_address(primary)
-        case _:
-            return None
-
-
-def _one_to_one_nat_address(value: JsonValue) -> str | None:
-    match value:
-        case {"one_to_one_nat": nat}:
-            return _address_field(nat)
-        case _:
-            return None
-
-
-def _address_field(value: JsonValue) -> str | None:
-    match value:
-        case {"address": str(address)}:
-            return address
-        case _:
-            return None
+def _first_nat_address(instance: resources_pb2.Instance) -> str | None:
+    if not instance.network_interfaces:
+        return None
+    first = instance.network_interfaces[0]
+    return first.primary_v4_address.one_to_one_nat.address or None
 
 
 def parse_address(value: JsonValue) -> Address:
-    match value:
-        case {"id": str(address_id), "name": str(name), **rest}:
-            external = rest.get("external_ipv4_address")
-            return Address(
-                address_id=address_id,
-                name=name,
-                ip=_address_field(external),
-                zone_id=_zone_field(external),
-                labels=parse_labels(rest.get("labels")),
-            )
-        case _:
-            msg = "yc printed an address without a string id and name"
-            raise YcOutputError(msg)
-
-
-def _zone_field(value: JsonValue) -> str | None:
-    match value:
-        case {"zone_id": str(zone_id)}:
-            return zone_id
-        case _:
-            return None
+    address = _parse(value, resources_pb2.Address(), "an address")
+    if not (address.id and address.name):
+        msg = "yc printed an address without a string id and name"
+        raise YcOutputError(msg)
+    external = address.external_ipv4_address
+    return Address(
+        address_id=address.id,
+        name=address.name,
+        ip=external.address or None,
+        zone_id=external.zone_id or None,
+        labels=dict(address.labels),
+    )
 
 
 def parse_disk(value: JsonValue) -> Disk:
-    match value:
-        case {"id": str(disk_id), "name": str(name), **rest}:
-            return Disk(
-                disk_id=disk_id, name=name, labels=parse_labels(rest.get("labels"))
-            )
-        case _:
-            msg = "yc printed a disk without a string id and name"
-            raise YcOutputError(msg)
+    disk = _parse(value, resources_pb2.Disk(), "a disk")
+    if not (disk.id and disk.name):
+        msg = "yc printed a disk without a string id and name"
+        raise YcOutputError(msg)
+    return Disk(disk_id=disk.id, name=disk.name, labels=dict(disk.labels))
 
 
 def parse_network(value: JsonValue) -> Network:
-    match value:
-        case {"id": str(network_id), "name": str(name)}:
-            return Network(network_id=network_id, name=name)
-        case _:
-            msg = "yc printed a network without a string id and name"
-            raise YcOutputError(msg)
+    network = _parse(value, resources_pb2.Network(), "a network")
+    if not (network.id and network.name):
+        msg = "yc printed a network without a string id and name"
+        raise YcOutputError(msg)
+    return Network(network_id=network.id, name=network.name)
 
 
 def parse_subnet(value: JsonValue) -> Subnet:
-    match value:
-        case {
-            "id": str(subnet_id),
-            "zone_id": str(zone_id),
-            "network_id": str(network_id),
-            **rest,
-        }:
-            name = rest.get("name")
-            return Subnet(
-                subnet_id=subnet_id,
-                name=name if isinstance(name, str) else "",
-                zone_id=zone_id,
-                network_id=network_id,
-                ranges=parse_list(rest.get("v4_cidr_blocks"), _parse_range, "ranges"),
-            )
-        case _:
-            msg = "yc printed a subnet without a string id, zone and network"
-            raise YcOutputError(msg)
+    subnet = _parse(value, resources_pb2.Subnet(), "a subnet")
+    if not (subnet.id and subnet.zone_id and subnet.network_id):
+        msg = "yc printed a subnet without a string id, zone and network"
+        raise YcOutputError(msg)
+    return Subnet(
+        subnet_id=subnet.id,
+        name=subnet.name,
+        zone_id=subnet.zone_id,
+        network_id=subnet.network_id,
+        ranges=tuple(_parse_range(cidr) for cidr in subnet.v4_cidr_blocks),
+    )
 
 
-def _parse_range(value: JsonValue) -> IPv4Network:
-    match value:
-        case str(cidr):
-            try:
-                return IPv4Network(cidr)
-            except ValueError as err:
-                msg = f"yc printed a subnet range that is not IPv4 CIDR: {cidr}"
-                raise YcOutputError(msg) from err
-        case _:
-            msg = "yc printed a subnet range that is not a string"
-            raise YcOutputError(msg)
-
-
-def parse_labels(value: JsonValue) -> Mapping[str, str]:
-    match value:
-        case None:
-            return {}
-        case {**labels}:
-            return {key: text for key, text in labels.items() if isinstance(text, str)}
-        case _:
-            msg = "yc printed labels that are not a map"
-            raise YcOutputError(msg)
+def _parse_range(cidr: str) -> IPv4Network:
+    try:
+        return IPv4Network(cidr)
+    except ValueError as err:
+        msg = f"yc printed a subnet range that is not IPv4 CIDR: {cidr}"
+        raise YcOutputError(msg) from err
 
 
 def parse_folder_cloud_id(value: JsonValue) -> str:
-    match value:
-        case {"cloud_id": str(cloud_id)}:
-            return cloud_id
-        case _:
-            msg = "yc printed a folder without a string cloud_id"
-            raise YcOutputError(msg)
+    folder = _parse(value, resources_pb2.Folder(), "a folder")
+    if not folder.cloud_id:
+        msg = "yc printed a folder without a string cloud_id"
+        raise YcOutputError(msg)
+    return folder.cloud_id
 
 
 def parse_quota_limits(value: JsonValue) -> dict[str, Quota]:
-    match value:
-        case {"quota_limits": limits}:
-            return dict(parse_list(limits, _parse_quota_limit, "quota limits"))
-        case {}:
-            return {}
-        case _:
-            msg = "yc printed quota limits that are not a map"
-            raise YcOutputError(msg)
+    response = _parse(value, resources_pb2.ListQuotaLimitsResponse(), "quota limits")
+    return dict(_quota(limit) for limit in response.quota_limits)
 
 
-def _parse_quota_limit(value: JsonValue) -> tuple[str, Quota]:
-    match value:
-        case {"quota_id": str(quota_id), **rest}:
-            return quota_id, Quota(
-                limit=_count(rest.get("limit"), quota_id),
-                usage=_count(rest.get("usage"), quota_id),
-            )
-        case _:
-            msg = "yc printed a quota limit without a string quota_id"
-            raise YcOutputError(msg)
-
-
-def _count(value: JsonValue, quota_id: str) -> int:
-    match value:
-        case None:
-            return 0
-        case bool():
-            pass
-        case int(number):
-            return number
-        case float(number) if number.is_integer():
-            return int(number)
-        case str(text) if text.isdigit():
-            return int(text)
-        case _:
-            pass
-    msg = f"yc printed a quota {quota_id} whose limit or usage is not a number"
-    raise YcOutputError(msg)
+def _quota(limit: resources_pb2.QuotaLimit) -> tuple[str, Quota]:
+    if not limit.quota_id:
+        msg = "yc printed a quota limit without a string quota_id"
+        raise YcOutputError(msg)
+    return limit.quota_id, Quota(limit=limit.limit, usage=limit.usage)

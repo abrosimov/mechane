@@ -80,8 +80,9 @@ yc-vpn destroy [--yes]
   cloud. Client configs are never written to disk by `yc-vpn`; a file you
   redirect them into holds a private key, so keep it private.
 - `destroy` lists what it will delete (instance, disk, static IP, the master
-  key in its store and `~/.config/yc-vpn`), asks for confirmation unless
-  `--yes` is given, and deletes them.
+  key in its store and the config directory described under
+  [Files](#files)), asks for confirmation unless `--yes` is given, and deletes
+  them.
 
 ### Settings
 
@@ -136,9 +137,14 @@ zone works `up` fails with a summary of all of them.
 
 ### Files
 
-`~/.config/yc-vpn/config.json` (directory `0700`, file `0600`) holds no
+`config.json` in the config directory (directory `0700`, file `0600`) holds no
 secret: the store choice and its mount and path, the settings, and the static
-IP the client configs point to.
+IP the client configs point to. The config directory is
+`$XDG_CONFIG_HOME/yc-vpn` when `XDG_CONFIG_HOME` is set to an absolute path,
+and `~/.config/yc-vpn` otherwise; a relative value is ignored, as the
+[XDG Base Directory specification](https://specifications.freedesktop.org/basedir-spec/latest/)
+requires. The file is the protobuf JSON form of the message `Config` in
+`proto/mechane/yc_vpn/config/v1/config.proto`.
 
 Client configs route all IPv4 and IPv6 traffic through the tunnel. The
 server's private key reaches the VM in its instance metadata, as part of the
@@ -155,6 +161,7 @@ The serial port output is available with
 ## Build and test
 
 ```
+uv run --directory yc-vpn buf lint
 uv run --directory yc-vpn ruff format --check
 uv run --directory yc-vpn ruff check
 uv run --directory yc-vpn pyrefly check
@@ -165,3 +172,15 @@ uv build --directory yc-vpn
 The commands run from the repository root; inside `yc-vpn/`, drop
 `--directory yc-vpn`. Ruff runs every rule except the few listed in
 `pyproject.toml`, and pyrefly runs with every check enabled.
+
+Every file format the tool reads or writes is described in `proto/`: the
+config file, the fields read from `yc --format json`, the OpenBao KV v2 bodies
+and the cloud-init user data. The Python modules generated from it go to
+`gen/`, which is not committed. The build hook `hatch_build.py` regenerates
+them with `buf generate` on every build of the checkout, and `uv sync` and
+every `uv run` build it when `proto/`, `buf.yaml`, `buf.gen.yaml`,
+`hatch_build.py` or `pyproject.toml` has changed, so the checks above always
+see current code. If `gen/` is deleted by hand, bring it back with
+`uv sync --reinstall-package mechane-yc-vpn`. The generator versions are the
+`generate` dependency group in `pyproject.toml`. An sdist carries `gen/`, so a
+wheel built from it needs neither generator.

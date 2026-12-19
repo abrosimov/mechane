@@ -1,7 +1,8 @@
 """The server's whole configuration as cloud-init user data, and its boot report.
 
 The document is JSON after the ``#cloud-config`` header: JSON is valid YAML,
-and ``json.dumps`` quotes every value correctly without a YAML library.
+and the protobuf JSON printer of ``mechane.yc_vpn.cloudinit.v1.CloudConfig``
+quotes every value correctly without a YAML library.
 
 cloud-init applies the files and commands once per instance. The unit
 ``yc-vpn-ready.service`` runs on every boot after ``wg-quick@wg0`` and writes
@@ -12,13 +13,15 @@ when WireGuard fails. On the first boot it is enabled and started by ``runcmd``
 after WireGuard, so it never reports before cloud-init has set WireGuard up.
 """
 
-import json
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
-from mechane_yc_vpn.yc import JsonValue
+from google.protobuf.struct_pb2 import ListValue
+
+from mechane.yc_vpn.cloudinit.v1 import cloud_config_pb2
+from mechane_yc_vpn.messages import to_json
 
 SSH_USER: Final = "yc-user"
 REPORT_PREFIX: Final = "yc-vpn"
@@ -107,28 +110,31 @@ WantedBy=timers.target
 """
 
 
-def _file(path: str, content: str, permissions: str) -> dict[str, JsonValue]:
-    return {
-        "path": path,
-        "content": content,
-        "owner": "root:root",
-        "permissions": permissions,
-    }
+def _file(path: str, content: str, permissions: str) -> cloud_config_pb2.WriteFile:
+    return cloud_config_pb2.WriteFile(
+        path=path, content=content, owner="root:root", permissions=permissions
+    )
+
+
+def _command(*argv: str) -> ListValue:
+    command = ListValue()
+    command.extend(argv)
+    return command
 
 
 def render_user_data(
     *, wireguard_config: str, ssh_public_key: str | None, idle_timeout_seconds: int
 ) -> str:
-    write_files: list[JsonValue] = [
+    write_files = [
         _file("/etc/sysctl.d/99-yc-vpn.conf", "net.ipv4.ip_forward = 1\n", "0644"),
         _file("/etc/wireguard/wg0.conf", wireguard_config, "0600"),
         _file(_READY_SCRIPT_PATH, _READY_SCRIPT, "0755"),
         _file(f"/etc/systemd/system/{_READY_UNIT}.service", _READY_SERVICE, "0644"),
     ]
-    runcmd: list[JsonValue] = [
-        ["sysctl", "--system"],
-        ["systemctl", "daemon-reload"],
-        ["systemctl", "enable", "--now", "wg-quick@wg0.service"],
+    runcmd = [
+        _command("sysctl", "--system"),
+        _command("systemctl", "daemon-reload"),
+        _command("systemctl", "enable", "--now", "wg-quick@wg0.service"),
     ]
     if idle_timeout_seconds > 0:
         write_files += [
@@ -136,28 +142,27 @@ def render_user_data(
             _file(f"/etc/systemd/system/{_IDLE_UNIT}.service", _IDLE_SERVICE, "0644"),
             _file(f"/etc/systemd/system/{_IDLE_UNIT}.timer", _IDLE_TIMER, "0644"),
         ]
-        runcmd.append(["systemctl", "enable", "--now", f"{_IDLE_UNIT}.timer"])
+        runcmd.append(_command("systemctl", "enable", "--now", f"{_IDLE_UNIT}.timer"))
     runcmd += [
-        ["systemctl", "enable", f"{_READY_UNIT}.service"],
-        ["systemctl", "start", f"{_READY_UNIT}.service"],
+        _command("systemctl", "enable", f"{_READY_UNIT}.service"),
+        _command("systemctl", "start", f"{_READY_UNIT}.service"),
     ]
-    document: dict[str, JsonValue] = {
-        "package_update": True,
-        "packages": ["wireguard", "iptables"],
-        "write_files": write_files,
-        "runcmd": runcmd,
-        "ssh_pwauth": False,
-    }
+    document = cloud_config_pb2.CloudConfig(
+        package_update=True,
+        packages=["wireguard", "iptables"],
+        write_files=write_files,
+        runcmd=runcmd,
+        ssh_pwauth=False,
+    )
     if ssh_public_key is not None:
-        document["users"] = [
-            {
-                "name": SSH_USER,
-                "shell": "/bin/bash",
-                "sudo": "ALL=(ALL) NOPASSWD:ALL",
-                "ssh_authorized_keys": [ssh_public_key],
-            }
-        ]
-    return "#cloud-config\n" + json.dumps(document, indent=2) + "\n"
+        user = document.users.add(
+            name=SSH_USER,
+            sudo="ALL=(ALL) NOPASSWD:ALL",
+            ssh_authorized_keys=[ssh_public_key],
+        )
+        # Set apart from the call, where ruff's S604 takes shell= for subprocess.
+        user.shell = "/bin/bash"
+    return "#cloud-config\n" + to_json(document, indent=2) + "\n"
 
 
 @dataclass(frozen=True)

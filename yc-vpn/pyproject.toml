@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "cryptography==51.0.1",
+    "protobuf==7.37.1",
     "segno==1.6.6",
 ]
 
@@ -13,15 +14,43 @@ dependencies = [
 yc-vpn = "mechane_yc_vpn.cli:main"
 
 [build-system]
-requires = ["uv_build>=0.13.17,<0.14.0"]
-build-backend = "uv_build"
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
 
 [dependency-groups]
+# The code generators. hatch_build.py installs exactly these into the build
+# environment, so they stay exact pins rather than lower bounds.
+generate = [
+    "buf-bin==1.76.0",
+    "grpcio-tools==1.86.1",
+]
 dev = [
+    { include-group = "generate" },
     "pyrefly>=1.5.3",
     "pytest>=9.2.0",
     "ruff>=0.17.8",
+    "types-protobuf>=7.37.0.20261218",
 ]
+
+[tool.uv]
+# The inputs of generation; a change to any of them rebuilds the editable
+# install, and with it gen/, on the next uv sync or uv run.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "hatch_build.py" },
+    { file = "buf.yaml" },
+    { file = "buf.gen.yaml" },
+    { file = "proto/**/*.proto" },
+]
+
+[tool.hatch.build]
+# Written by hatch_build.py and git-ignored, which would otherwise keep it out.
+artifacts = ["gen/"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mechane_yc_vpn", "gen/mechane"]
+
+[tool.hatch.build.hooks.custom]
 
 [tool.ruff]
 line-length = 88
@@ -51,6 +80,11 @@ ignore = [
 # are the expectation rather than a magic constant.
 "tests/*.py" = ["S101", "PLR2004"]
 
+[tool.ruff.lint.isort]
+# mechane is the generated package in gen/; naming it keeps import order the
+# same whether or not gen/ exists yet.
+known-first-party = ["mechane", "mechane_yc_vpn"]
+
 [tool.ruff.format]
 quote-style = "double"
 
@@ -60,7 +94,7 @@ addopts = "--strict-markers --import-mode=importlib"
 
 [tool.pyrefly]
 project-includes = ["src", "tests"]
-search-path = ["src", "tests"]
+search-path = ["src", "tests", "gen"]
 python-version = "3.13"
 preset = "all"
 check-unannotated-defs = true

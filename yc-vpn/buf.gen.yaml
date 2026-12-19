@@ -1,0 +1,15 @@
+# Run only by the build hook in hatch_build.py, which puts the build
+# environment first on PATH: its python carries the protoc that
+# build-system.requires pins in pyproject.toml, and that protoc version pins
+# both built-in generators.
+version: v2
+clean: true
+inputs:
+  - directory: proto
+plugins:
+  - protoc_builtin: python
+    protoc_path: [python, -m, grpc_tools.protoc]
+    out: gen
+  - protoc_builtin: pyi
+    protoc_path: [python, -m, grpc_tools.protoc]
+    out: gen

@@ -1,0 +1,100 @@
+syntax = "proto3";
+
+// The fields this tool reads from `yc ... --format json`.
+//
+// yc documents no schema for its JSON output. It prints the Yandex Cloud API
+// messages with their proto field names, so each message here is a subset of
+// the one named beside it in github.com/yandex-cloud/cloudapi, with the same
+// field names and numbers, and the same types except where a comment says
+// otherwise. Status enums are strings here: protobuf JSON prints an enum as its
+// value name, and a string still reads a status that this copy does not list.
+package mechane.yc_vpn.yc.v1;
+
+// yandex.cloud.compute.v1.Zone
+message Zone {
+  string id = 1;
+  string status = 3;
+}
+
+// yandex.cloud.compute.v1.Instance
+message Instance {
+  string id = 1;
+  string name = 4;
+  map<string, string> labels = 6;
+  string zone_id = 7;
+  string status = 10;
+  repeated NetworkInterface network_interfaces = 14;
+}
+
+// yandex.cloud.compute.v1.NetworkInterface
+message NetworkInterface {
+  PrimaryAddress primary_v4_address = 4;
+}
+
+// yandex.cloud.compute.v1.PrimaryAddress
+message PrimaryAddress {
+  string address = 1;
+  OneToOneNat one_to_one_nat = 2;
+}
+
+// yandex.cloud.compute.v1.OneToOneNat
+message OneToOneNat {
+  string address = 1;
+}
+
+// yandex.cloud.compute.v1.Disk
+message Disk {
+  string id = 1;
+  string name = 4;
+  map<string, string> labels = 6;
+}
+
+// yandex.cloud.vpc.v1.Address
+message Address {
+  string id = 1;
+  string name = 4;
+  map<string, string> labels = 6;
+  ExternalIpv4Address external_ipv4_address = 7;
+}
+
+// yandex.cloud.vpc.v1.ExternalIpv4Address
+message ExternalIpv4Address {
+  string address = 1;
+  string zone_id = 2;
+}
+
+// yandex.cloud.vpc.v1.Network
+message Network {
+  string id = 1;
+  string name = 4;
+}
+
+// yandex.cloud.vpc.v1.Subnet
+message Subnet {
+  string id = 1;
+  string name = 4;
+  string network_id = 7;
+  string zone_id = 8;
+  repeated string v4_cidr_blocks = 10;
+}
+
+// yandex.cloud.resourcemanager.v1.Folder
+message Folder {
+  string id = 1;
+  string cloud_id = 2;
+}
+
+// yandex.cloud.quotamanager.v1.ListQuotaLimitsResponse
+message ListQuotaLimitsResponse {
+  repeated QuotaLimit quota_limits = 2;
+}
+
+// yandex.cloud.quotamanager.v1.QuotaLimit, whose limit and usage are
+// google.protobuf.DoubleValue. Every quota read here is a whole count, and an
+// int64 reads the JSON number of a whole double while it refuses a fraction
+// or a boolean, which the DoubleValue parser still takes as 1.
+message QuotaLimit {
+  string quota_id = 1;
+  int64 limit = 2;
+  int64 usage = 3;
+}

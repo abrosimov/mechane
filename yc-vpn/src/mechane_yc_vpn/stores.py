@@ -19,7 +19,11 @@ from pathlib import Path
 from typing import Final, Literal, Protocol
 from urllib.parse import quote, urlsplit
 
+from google.protobuf.json_format import ParseError
+
+from mechane.yc_vpn.openbao.v1 import kv_pb2
 from mechane_yc_vpn.errors import YcVpnError
+from mechane_yc_vpn.messages import parse_object, to_json
 from mechane_yc_vpn.yc import JsonValue
 
 type StoreKind = Literal["keychain", "openbao", "keyring"]
@@ -307,51 +311,33 @@ def openbao_connection(environ: Mapping[str, str], home: Path) -> OpenBaoConnect
 
 
 def parse_openbao_secret(document: JsonValue) -> str:
-    match document:
-        case {"data": inner}:
-            return _parse_openbao_data(inner)
-        case _:
-            msg = "OpenBao answered without a data object"
-            raise StoreError(msg)
-
-
-def _parse_openbao_data(value: JsonValue) -> str:
-    match value:
-        case {"data": fields}:
-            return _parse_openbao_fields(fields)
-        case _:
-            msg = "the OpenBao answer has no KV v2 data object"
-            raise StoreError(msg)
-
-
-def _parse_openbao_fields(value: JsonValue) -> str:
-    match value:
-        case {"master_key": str(secret)}:
-            return secret
-        case _:
-            msg = f"the OpenBao secret has no string field {OPENBAO_FIELD!r}"
-            raise StoreError(msg)
+    try:
+        answer = parse_object(document, kv_pb2.ReadSecretResponse())
+    except ParseError as err:
+        # The schema's error quotes the offending value, which may be the key.
+        msg = "OpenBao answered with a KV v2 secret of an unexpected shape"
+        raise StoreError(msg) from err
+    if not answer.HasField("data"):
+        msg = "OpenBao answered without a data object"
+        raise StoreError(msg)
+    if not answer.data.HasField("data"):
+        msg = "the OpenBao answer has no KV v2 data object"
+        raise StoreError(msg)
+    secret = answer.data.data
+    if not secret.HasField(OPENBAO_FIELD):
+        msg = f"the OpenBao secret has no string field {OPENBAO_FIELD!r}"
+        raise StoreError(msg)
+    return secret.master_key
 
 
 def _openbao_errors(body: str) -> str:
     excerpt = body.strip()[:_ERROR_EXCERPT]
     try:
         document: JsonValue = json.loads(body)
-    except json.JSONDecodeError:
+        answer = parse_object(document, kv_pb2.ErrorResponse())
+    except (json.JSONDecodeError, ParseError):
         return excerpt
-    match document:
-        case {"errors": errors}:
-            return _joined_errors(errors) or excerpt
-        case _:
-            return excerpt
-
-
-def _joined_errors(value: JsonValue) -> str:
-    match value:
-        case [*errors]:
-            return "; ".join(str(error) for error in errors)
-        case _:
-            return ""
+    return "; ".join(answer.errors) or excerpt
 
 
 class OpenBaoStore:
@@ -379,8 +365,8 @@ class OpenBaoStore:
         return parse_openbao_secret(document)
 
     def save(self, secret: str) -> None:
-        body: JsonValue = {"data": {OPENBAO_FIELD: secret}}
-        status, answer = self.__request("POST", "data", json.dumps(body))
+        body = kv_pb2.WriteSecretRequest(data=kv_pb2.Secret(master_key=secret))
+        status, answer = self.__request("POST", "data", to_json(body, indent=None))
         self.__check(status, answer, "store")
 
     def delete(self) -> None:
