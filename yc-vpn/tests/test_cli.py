@@ -1,16 +1,18 @@
-"""The command line: argument parsing, the store prompt, qr, conf, move-keys, destroy.
+"""The command line: parsing, the store prompt, qr, conf, export, move-keys, destroy.
 
 ``main`` runs with HOME and PATH in the test's temporary directory. Where a
 command reaches the cloud, a stand-in ``yc`` on PATH answers the folder lookup
 and ``Deployment`` is replaced by a double that records what it is asked.
 ``move-keys`` runs against in-memory secret stores, so no keychain, keyring or
 OpenBao is touched. ``conf`` reads a saved config and a ``keyring`` stand-in on
-PATH, and writes only under the test's temporary directory.
+PATH, and writes only under the test's temporary directory. ``export`` runs
+against stand-ins for both ``yc`` and ``keyring`` that record their arguments.
 """
 
 import base64
 import errno
 import io
+import json
 import os
 import stat
 import sys
@@ -829,3 +831,449 @@ def test_up_points_at_conf_for_a_desktop_and_qr_for_a_phone(
     assert "`yc-vpn conf N`" in last
     assert "`yc-vpn qr N`" in last
     assert last.endswith("N from 1 to 3")
+
+
+EXIT_NOTHING_TO_CONNECT = 3
+FOLDER_LOOKUP = "config get folder-id"
+INSTANCE_LISTING = "compute instance list --format json"
+SERVES_THE_MASTER_KEY = (
+    f'[ "$1" = get ] && [ "$2" = yc-vpn ] && echo {MASTER} && exit 0\nexit 1\n'
+)
+NO_YC_ON_PATH = "the Yandex Cloud CLI `yc` is not on PATH"
+
+
+class ForbiddenInput(io.StringIO):
+    @override
+    def isatty(self) -> bool:
+        return False
+
+    @override
+    def read(self, size: int | None = -1, /) -> str:
+        msg = "export read from stdin"
+        raise AssertionError(msg)
+
+    @override
+    def readline(self, size: int | None = -1, /) -> str:
+        msg = "export read from stdin"
+        raise AssertionError(msg)
+
+
+@pytest.fixture
+def no_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "stdin", ForbiddenInput(""))
+
+
+def instance_listing(
+    *,
+    name: str = "yc-vpn",
+    status: str = "RUNNING",
+    labels: dict[str, str] | None = None,
+) -> str:
+    managed = {"managed-by": "yc-vpn"} if labels is None else labels
+    return json.dumps(
+        [
+            {
+                "id": "instance-1",
+                "name": name,
+                "zone_id": "ru-central1-a",
+                "status": status,
+                "labels": managed,
+            }
+        ]
+    )
+
+
+@dataclass(frozen=True)
+class ExportWorld:
+    settings: Settings
+    keys: Keys
+    yc_log: Path
+    keyring_log: Path
+
+    def yc_calls(self) -> list[str]:
+        return _logged(self.yc_log)
+
+    def keyring_calls(self) -> list[str]:
+        return _logged(self.keyring_log)
+
+    def config_for(self, number: int) -> str:
+        return client_config(
+            self.settings,
+            number,
+            self.keys.client_private_keys[number - 1],
+            self.keys.server_public_key,
+            ENDPOINT_IP,
+        )
+
+    def secrets_in(self, text: str, *, except_client: int | None = None) -> list[str]:
+        secrets = [MASTER, self.keys.server_private_key]
+        for number, key in enumerate(self.keys.client_private_keys, start=1):
+            if number != except_client:
+                secrets.append(key)
+        return [secret for secret in secrets if secret in text]
+
+
+def _logged(log: Path) -> list[str]:
+    if not log.exists():
+        return []
+    return log.read_text(encoding="utf-8").splitlines()
+
+
+@dataclass(frozen=True)
+class ExportScenario:
+    listing: str = "[]"
+    listing_error: str | None = None
+    folder: str = "b1gfolder"
+    keyring: str = SERVES_THE_MASTER_KEY
+    endpoint_ip: str | None = ENDPOINT_IP
+
+
+@pytest.fixture
+def export_world(
+    install: Callable[[str, str], Path], tmp_path: Path
+) -> Callable[[ExportScenario], ExportWorld]:
+    def build(scenario: ExportScenario) -> ExportWorld:
+        yc_log = tmp_path / "yc-calls"
+        keyring_log = tmp_path / "keyring-calls"
+        if scenario.listing_error is None:
+            listing = f"printf '%s' '{scenario.listing}'\nexit 0\n"
+        else:
+            listing = f"echo '{scenario.listing_error}' >&2\nexit 1\n"
+        _ = install(
+            "yc",
+            f'echo "$*" >> "{yc_log}"\n'
+            f'[ "$1 $2 $3" = "config get folder-id" ] && echo "{scenario.folder}"'
+            " && exit 0\n"
+            f'if [ "$1 $2 $3" = "compute instance list" ]; then\n{listing}fi\n'
+            'echo "unexpected yc call: $*" >&2\nexit 2\n',
+        )
+        _ = install("keyring", f'echo "$*" >> "{keyring_log}"\n{scenario.keyring}')
+        settings = Settings()
+        ConfigStore(default_config_directory()).save(
+            Config(StoreChoice("keyring"), settings, endpoint_ip=scenario.endpoint_ip)
+        )
+        return ExportWorld(
+            settings,
+            derive_keys(MASTER, settings.clients),
+            yc_log,
+            keyring_log,
+        )
+
+    return build
+
+
+@pytest.mark.usefixtures("no_input")
+@pytest.mark.parametrize("number", [1, 3])
+@pytest.mark.parametrize(
+    "status",
+    ["RUNNING", "STOPPED", "STOPPING", "STARTING", "PROVISIONING", "ERROR"],
+)
+def test_export_prints_what_qr_text_prints_for_an_instance_in_any_status(
+    export_world: Callable[[ExportScenario], ExportWorld],
+    capsys: pytest.CaptureFixture[str],
+    status: str,
+    number: int,
+) -> None:
+    world = export_world(ExportScenario(listing=instance_listing(status=status)))
+    assert cli.main(["qr", str(number), "--text"]) == 0
+    from_qr = capsys.readouterr().out
+
+    assert cli.main(["export", str(number)]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == from_qr
+    assert captured.out == world.config_for(number)
+    assert captured.err == ""
+    assert world.secrets_in(captured.out, except_client=number) == []
+    assert world.yc_calls() == [FOLDER_LOOKUP, INSTANCE_LISTING]
+
+
+@pytest.mark.usefixtures("no_input")
+def test_export_without_a_deployment_exits_3_and_never_looks_for_yc(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(["export", "1"]) == EXIT_NOTHING_TO_CONNECT
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "yc-vpn: nothing to connect to: no deployment is configured in "
+        f"{default_config_directory()}\n"
+    )
+
+
+@pytest.mark.usefixtures("no_input")
+@pytest.mark.parametrize(
+    "listing",
+    [
+        "[]",
+        "null",
+        instance_listing(name="web"),
+        instance_listing(name="yc-vpn-2"),
+        instance_listing(name="YC-VPN"),
+    ],
+    ids=["empty list", "null", "other name", "name with suffix", "name in capitals"],
+)
+def test_export_without_an_instance_named_yc_vpn_exits_3_and_leaves_the_keys_alone(
+    export_world: Callable[[ExportScenario], ExportWorld],
+    capsys: pytest.CaptureFixture[str],
+    listing: str,
+) -> None:
+    world = export_world(ExportScenario(listing=listing))
+
+    assert cli.main(["export", "1"]) == EXIT_NOTHING_TO_CONNECT
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "yc-vpn: nothing to connect to: no instance named yc-vpn exists in the cloud\n"
+    )
+    assert world.keyring_calls() == []
+    assert world.yc_calls() == [FOLDER_LOOKUP, INSTANCE_LISTING]
+
+
+@pytest.mark.parametrize("number", [0, Settings().clients + 1], ids=["zero", "above"])
+def test_export_with_a_client_outside_the_range_exits_1_without_running_yc(
+    export_world: Callable[[ExportScenario], ExportWorld],
+    capsys: pytest.CaptureFixture[str],
+    number: int,
+) -> None:
+    world = export_world(ExportScenario(listing=instance_listing()))
+
+    assert cli.main(["export", str(number)]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        f"yc-vpn: error: client {number} is outside 1-{world.settings.clients}\n"
+    )
+    assert world.yc_calls() == []
+    assert world.keyring_calls() == []
+
+
+@pytest.mark.parametrize("number", ["-1", "abc", "1.5"])
+def test_export_with_a_client_that_is_not_a_whole_number_is_a_usage_error(
+    export_world: Callable[[ExportScenario], ExportWorld], number: str
+) -> None:
+    world = export_world(ExportScenario(listing=instance_listing()))
+
+    with pytest.raises(SystemExit) as caught:
+        _ = cli.main(["export", number])
+
+    assert caught.value.code == 2
+    assert world.yc_calls() == []
+
+
+def test_export_without_yc_on_path_exits_1_and_names_yc(
+    install: Callable[[str, str], Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ = install("keyring", SERVES_THE_MASTER_KEY)
+    ConfigStore(default_config_directory()).save(
+        Config(StoreChoice("keyring"), Settings(), endpoint_ip=ENDPOINT_IP)
+    )
+
+    assert cli.main(["export", "1"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(f"yc-vpn: error: {NO_YC_ON_PATH}")
+    assert MASTER not in captured.err
+
+
+def test_export_when_yc_refuses_the_instance_list_exits_1_with_its_reason(
+    export_world: Callable[[ExportScenario], ExportWorld],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    world = export_world(
+        ExportScenario(
+            listing_error="ERROR: rpc error: code = Unauthenticated "
+            "desc = The token is invalid"
+        )
+    )
+
+    assert cli.main(["export", "1"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "yc-vpn: error: yc compute instance list: The token is invalid\n"
+    )
+    assert world.keyring_calls() == []
+
+
+def test_export_when_yc_prints_something_that_is_not_json_exits_1(
+    export_world: Callable[[ExportScenario], ExportWorld],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    world = export_world(ExportScenario(listing="not json"))
+
+    assert cli.main(["export", "1"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("yc-vpn: error: yc compute instance list: ")
+    assert world.keyring_calls() == []
+
+
+@pytest.mark.parametrize("folder", ["", "  "], ids=["empty", "blank"])
+def test_export_without_a_folder_id_exits_1_before_listing_instances(
+    export_world: Callable[[ExportScenario], ExportWorld],
+    capsys: pytest.CaptureFixture[str],
+    folder: str,
+) -> None:
+    world = export_world(ExportScenario(listing=instance_listing(), folder=folder))
+
+    assert cli.main(["export", "1"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "yc-vpn: error: yc has no folder-id configured; run `yc init` or "
+        "`yc config set folder-id <folder id>`\n"
+    )
+    assert world.yc_calls() == [FOLDER_LOOKUP]
+    assert world.keyring_calls() == []
+
+
+@pytest.mark.parametrize("labels", [{}, {"managed-by": "someone-else"}])
+def test_export_of_an_instance_without_the_managed_label_exits_1(
+    export_world: Callable[[ExportScenario], ExportWorld],
+    capsys: pytest.CaptureFixture[str],
+    labels: dict[str, str],
+) -> None:
+    world = export_world(ExportScenario(listing=instance_listing(labels=labels)))
+
+    assert cli.main(["export", "1"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "yc-vpn: error: the instance named yc-vpn exists without the label "
+        "managed-by=yc-vpn; yc-vpn did not create it and leaves it alone. "
+        "Rename or delete it\n"
+    )
+    assert world.keyring_calls() == []
+
+
+@pytest.mark.parametrize(
+    ("document", "reason"),
+    [
+        ("{not json", " is not valid JSON: "),
+        ("{}", ": the file is not a yc-vpn config"),
+        ('{"version": 2}', ": config version 2 is not supported by this yc-vpn"),
+    ],
+    ids=["not json", "not a config", "unsupported version"],
+)
+def test_export_with_an_unusable_config_file_exits_1_without_running_yc(
+    export_world: Callable[[ExportScenario], ExportWorld],
+    capsys: pytest.CaptureFixture[str],
+    document: str,
+    reason: str,
+) -> None:
+    world = export_world(ExportScenario(listing=instance_listing()))
+    path = ConfigStore(default_config_directory()).path
+    _ = path.write_text(document, encoding="utf-8")
+
+    assert cli.main(["export", "1"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(f"yc-vpn: error: {path}{reason}")
+    assert world.yc_calls() == []
+    assert world.keyring_calls() == []
+
+
+def test_export_when_the_store_holds_no_key_exits_1(
+    export_world: Callable[[ExportScenario], ExportWorld],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    world = export_world(ExportScenario(listing=instance_listing(), keyring="exit 1\n"))
+
+    assert cli.main(["export", "1"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "yc-vpn: error: the keyring CLI (service yc-vpn, user master-key)"
+        " holds no yc-vpn master key\n"
+    )
+    assert world.keyring_calls() == ["get yc-vpn master-key"]
+
+
+@pytest.mark.parametrize(
+    ("keyring", "reason"),
+    [
+        ('echo "backend is locked" >&2\nexit 1\n', "backend is locked"),
+        (f"echo {MASTER} >&2\necho wrong >&2\nexit 1\n", "wrong"),
+    ],
+    ids=["locked", "key on stderr before the reason"],
+)
+def test_export_when_the_store_fails_exits_1_without_the_key(
+    export_world: Callable[[ExportScenario], ExportWorld],
+    capsys: pytest.CaptureFixture[str],
+    keyring: str,
+    reason: str,
+) -> None:
+    _ = export_world(ExportScenario(listing=instance_listing(), keyring=keyring))
+
+    assert cli.main(["export", "1"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        f"yc-vpn: error: keyring could not read the master key: {reason}\n"
+    )
+    assert MASTER not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("key", "reason"),
+    [
+        ("not-base64!", "is not base64"),
+        (base64.b64encode(b"short").decode(), "is 5 bytes, not 32"),
+    ],
+)
+def test_export_with_a_malformed_stored_key_exits_1_without_printing_it(
+    export_world: Callable[[ExportScenario], ExportWorld],
+    capsys: pytest.CaptureFixture[str],
+    key: str,
+    reason: str,
+) -> None:
+    _ = export_world(
+        ExportScenario(listing=instance_listing(), keyring=f"echo '{key}'\nexit 0\n")
+    )
+
+    assert cli.main(["export", "1"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("yc-vpn: error: ")
+    assert reason in captured.err
+    assert key not in captured.err
+
+
+def test_export_without_an_endpoint_ip_exits_1_with_nothing_on_stdout(
+    export_world: Callable[[ExportScenario], ExportWorld],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    world = export_world(ExportScenario(listing=instance_listing(), endpoint_ip=None))
+
+    assert cli.main(["export", "1"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "yc-vpn: error: the server's IP is not known yet; run `yc-vpn up` first\n"
+    )
+    assert world.secrets_in(captured.err) == []
+
+
+def test_export_runs_nothing_but_the_folder_lookup_and_the_instance_listing(
+    export_world: Callable[[ExportScenario], ExportWorld],
+) -> None:
+    world = export_world(ExportScenario(listing=instance_listing(status="STOPPED")))
+
+    assert cli.main(["export", "2"]) == 0
+
+    assert world.yc_calls() == [FOLDER_LOOKUP, INSTANCE_LISTING]
+    assert world.keyring_calls() == ["get yc-vpn master-key"]

@@ -28,10 +28,12 @@ from mechane_yc_vpn.deployment import (
     Deployment,
     Environment,
     ForeignResourceError,
+    NoDeployment,
     ServerFailedError,
     StoreChoiceRequiredError,
     Timing,
     UpRequest,
+    export_client_config,
     load_client_config,
     move_keys,
     resolve_store,
@@ -1038,6 +1040,91 @@ def test_load_client_config_builds_the_config_without_the_cloud(world: World) ->
     assert f"Endpoint = {INSTANCE_IP}:43517" in lines
     assert "DNS = 77.88.8.8" in lines
     assert world.yc.calls == []
+
+
+class RecordingConnect:
+    def __init__(self, cloud: Cloud) -> None:
+        self.__cloud = cloud
+        self.calls = 0
+
+    def __call__(self) -> Cloud:
+        self.calls += 1
+        return self.__cloud
+
+
+def test_export_without_a_deployment_returns_no_deployment_and_never_connects(
+    world: World,
+) -> None:
+    connect = RecordingConnect(Cloud(world.yc))
+
+    exported = export_client_config(world.configs, world.stores.open, connect, 1)
+
+    assert exported == NoDeployment(
+        f"no deployment is configured in {world.configs.directory}"
+    )
+    assert connect.calls == 0
+    assert world.yc.calls == []
+    assert world.stores.opened == []
+
+
+@pytest.mark.parametrize("number", [0, 4])
+def test_export_outside_the_clients_raises_before_connecting(
+    world: World, number: int
+) -> None:
+    world.configs.save(Config(KEYCHAIN, Settings(), endpoint_ip=INSTANCE_IP))
+    world.stores.secrets[KEYCHAIN] = MASTER
+    connect = RecordingConnect(Cloud(world.yc))
+
+    with pytest.raises(YcVpnError, match=f"client {number} is outside 1-3"):
+        _ = export_client_config(world.configs, world.stores.open, connect, number)
+
+    assert connect.calls == 0
+    assert world.stores.opened == []
+
+
+def test_export_without_the_instance_returns_no_deployment_and_opens_no_store(
+    world: World,
+) -> None:
+    world.configs.save(Config(KEYCHAIN, Settings(), endpoint_ip=INSTANCE_IP))
+    world.stores.secrets[KEYCHAIN] = MASTER
+    world.yc.instances.append(FakeInstance("other", A, "RUNNING", name="web"))
+    connect = RecordingConnect(Cloud(world.yc))
+
+    exported = export_client_config(world.configs, world.stores.open, connect, 1)
+
+    assert exported == NoDeployment("no instance named yc-vpn exists in the cloud")
+    assert connect.calls == 1
+    assert world.stores.opened == []
+
+
+def test_export_of_an_unlabelled_instance_raises_and_opens_no_store(
+    world: World,
+) -> None:
+    world.configs.save(Config(KEYCHAIN, Settings(), endpoint_ip=INSTANCE_IP))
+    world.stores.secrets[KEYCHAIN] = MASTER
+    world.yc.instances.append(FakeInstance("instance-old", A, "RUNNING", labels={}))
+
+    with pytest.raises(ForeignResourceError) as caught:
+        _ = export_client_config(
+            world.configs, world.stores.open, RecordingConnect(Cloud(world.yc)), 1
+        )
+
+    assert str(caught.value) == foreign_message("instance")
+    assert world.stores.opened == []
+
+
+@pytest.mark.parametrize("status", ["RUNNING", "STOPPED"])
+def test_export_returns_the_stored_client_config_and_only_reads_the_cloud(
+    world: World, status: str
+) -> None:
+    _ = deploy_existing(world, status)
+
+    exported = export_client_config(
+        world.configs, world.stores.open, RecordingConnect(Cloud(world.yc)), 2
+    )
+
+    assert exported == load_client_config(world.configs, world.stores.open, 2)
+    assert world.yc.mutations() == []
 
 
 def test_a_refused_zone_is_cleaned_up_and_the_next_zone_tried(world: World) -> None:
