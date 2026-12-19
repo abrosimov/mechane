@@ -47,6 +47,8 @@ def parse_duration(text: str) -> int:
 def format_duration(seconds: int) -> str:
     if seconds == 0:
         return "never"
+    if seconds < 0:
+        return f"{seconds}s"
     hours, rest = divmod(seconds, SECONDS_PER_HOUR)
     minutes, rest = divmod(rest, SECONDS_PER_MINUTE)
     parts = (f"{hours}h" if hours else "", f"{minutes}m" if minutes else "")
