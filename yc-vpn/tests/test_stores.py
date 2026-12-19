@@ -682,6 +682,26 @@ def test_openbao_load_of_a_key_that_is_not_a_string_never_repeats_it(
     assert "leak-me" not in str(caught.value)
 
 
+def test_openbao_load_of_a_body_that_repeats_the_key_refuses_it_without_either_value(
+    bao: FakeBao, pki: Pki, home_dir: Path
+) -> None:
+    other = base64.b64encode(bytes(range(1, 33))).decode()
+    body = (
+        '{"data": {"data": {"master_key": '
+        + json.dumps(MASTER)
+        + ', "master_key": '
+        + json.dumps(other)
+        + "}}}"
+    )
+    bao.responses["GET", DATA_PATH] = (200, body)
+
+    with pytest.raises(StoreError) as caught:
+        _ = bao_store(bao, pki, home_dir).load()
+
+    assert MASTER not in str(caught.value)
+    assert other not in str(caught.value)
+
+
 @pytest.mark.parametrize(
     "body",
     [

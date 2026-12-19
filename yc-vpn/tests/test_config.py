@@ -369,6 +369,29 @@ def test_a_version_2_file_is_named_as_such_whatever_the_rest_looks_like(
     )
 
 
+@pytest.mark.parametrize(
+    ("original", "duplicated"),
+    [
+        pytest.param('"version": 1', '"version": 2, "version": 1', id="version"),
+        pytest.param('"port": 43517', '"port": 51820, "port": 43517', id="port"),
+        pytest.param(
+            '"kind": "keychain"', '"kind": "keyring", "kind": "keychain"', id="kind"
+        ),
+    ],
+)
+def test_a_file_that_repeats_a_key_is_refused(
+    tmp_path: Path, original: str, duplicated: str
+) -> None:
+    store = ConfigStore(tmp_path / "yc-vpn")
+    valid = json.dumps(document())
+    assert original in valid
+    store.directory.mkdir(parents=True)
+    _ = store.path.write_text(valid.replace(original, duplicated), encoding="utf-8")
+
+    with pytest.raises(ConfigError):
+        _ = store.load()
+
+
 @pytest.mark.parametrize("version", [0, 3], ids=str)
 def test_another_small_version_is_named_as_unsupported(
     tmp_path: Path, version: int

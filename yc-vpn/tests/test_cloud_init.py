@@ -4,6 +4,7 @@ import base64
 import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 
 import pytest
 
@@ -374,6 +375,21 @@ def test_a_final_line_older_than_since_by_more_than_the_skew_is_ignored(
 
 def test_a_final_line_after_since_is_a_finished_boot() -> None:
     assert boot_finished(BANNER + finished(), FINISHED_AT - timedelta(minutes=5))
+
+
+def test_a_finished_boot_never_lacks_the_report_printed_two_seconds_before_it() -> None:
+    since = AT
+    output = (
+        BANNER
+        + ready(since - CLOCK_SKEW - timedelta(seconds=2))
+        + finished(format_datetime(since - CLOCK_SKEW + timedelta(seconds=2)))
+    )
+
+    finished_without_report = (
+        boot_finished(output, since) and boot_report(output, since) is None
+    )
+
+    assert not finished_without_report
 
 
 def test_a_stale_final_line_does_not_hide_a_fresh_one_of_the_same_boot() -> None:

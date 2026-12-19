@@ -768,6 +768,48 @@ def test_a_wake_ignores_the_finished_line_of_the_previous_boot(
     assert world.clock.monotonic() >= Timing().ready_timeout
 
 
+def previous_boot_split_by_the_skew() -> str:
+    return (
+        BANNER
+        + ready_line(START - CLOCK_SKEW - timedelta(seconds=2))
+        + finished_line(START - CLOCK_SKEW + timedelta(seconds=2))
+    )
+
+
+def test_a_wake_whose_previous_boot_reported_just_outside_the_skew_does_not_fail_it(
+    world: World,
+) -> None:
+    instance = deploy_existing(world, "STOPPED")
+    world.yc.serial[instance.instance_id] = previous_boot_split_by_the_skew()
+    world.yc.boot = "nothing"
+
+    with pytest.raises(YcVpnError, match="did not report") as caught:
+        _ = world.deployment.up(UpRequest())
+
+    assert type(caught.value) is YcVpnError
+    assert world.clock.monotonic() >= Timing().ready_timeout
+
+
+def test_a_wake_waits_through_the_previous_boot_for_the_report_of_the_new_one(
+    world: World,
+) -> None:
+    _ = deploy_existing(world, "STOPPED")
+    previous = previous_boot_split_by_the_skew()
+    world.yc.boot = "nothing"
+    world.yc.serial_polls = [
+        previous,
+        previous,
+        previous,
+        previous + BANNER + ready_line(START + timedelta(seconds=30)),
+    ]
+
+    result = world.deployment.up(UpRequest())
+
+    assert "WireGuard is up" in world.said
+    assert world.yc.serial_polled() == 4
+    assert result.endpoint.endswith(":43517")
+
+
 def test_a_wake_whose_new_boot_finishes_without_a_report_fails_early(
     world: World,
 ) -> None:
@@ -1280,6 +1322,26 @@ def test_an_ssh_key_with_a_dollar_stops_up_before_anything_is_created(
         f"subnet-{zone}" for zone in DEFAULT_ZONES
     ]
     assert world.yc.user_data == []
+
+
+def test_an_ssh_key_with_a_dollar_leaves_the_key_config_and_leftovers_untouched(
+    world: World, tmp_path: Path
+) -> None:
+    world.yc.disks.append(FakeDisk("disk-left"))
+    key = tmp_path / "id_ed25519.pub"
+    _ = key.write_text(
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyOnly me$HOME\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(UserDataError, match="SSH public key"):
+        _ = world.deployment.up(UpRequest(store=KEYCHAIN, ssh_key=key))
+
+    assert world.stores.saved == []
+    assert world.stores.secrets == {}
+    assert not world.configs.path.exists()
+    assert world.yc.mutations() == []
+    assert [disk.disk_id for disk in world.yc.disks] == ["disk-left"]
 
 
 @pytest.mark.parametrize("with_key", [False, True], ids=["no key", "key"])
