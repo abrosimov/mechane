@@ -81,13 +81,50 @@ jobs:
       - name: Build the release binary
         run: swift build --package-path keylayout -c release --build-system swiftbuild --arch arm64 --arch x86_64
 
+  # The tests replace yc, the secret stores and OpenBao with fakes, so the
+  # job needs no cloud account and no credentials.
+  yc-vpn:
+    name: yc-vpn
+    runs-on: ubuntu-26.04
+    # The tests take under ten seconds; the rest is installing uv and Python.
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: yc-vpn
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          working-directory: yc-vpn
+
+      # The only network step: Python and the locked dependencies.
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Check formatting
+        run: uv run --locked ruff format --check
+
+      - name: Lint
+        run: uv run --locked ruff check
+
+      - name: Type check
+        run: uv run --locked pyrefly check
+
+      - name: Test
+        run: uv run --locked pytest
+
   # The check the baseline ruleset requires once the repository has the
   # topic ci-gated. Every other job belongs in needs; a job skipped on
   # purpose does not fail it.
   required:
     name: required
     if: always()
-    needs: [actionlint, gitleaks, keylayout]
+    needs: [actionlint, gitleaks, keylayout, yc-vpn]
     runs-on: ubuntu-26.04
     steps:
       - name: All jobs passed
