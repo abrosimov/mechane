@@ -35,7 +35,7 @@ jobs:
     name: gitleaks
     permissions:
       contents: read
-    uses: abrosimov/.github/.github/workflows/gitleaks.yml@5a11ac1614d2512d0785c59c92114ce73183aae8 # master
+    uses: abrosimov/.github/.github/workflows/gitleaks.yml@cd9f9490c07d119bb9d0b0d21da3bf9cd9714f41 # master
 
   # The system tests read ABC and Russian - PC through Text Input Sources,
   # which every macOS installs.
