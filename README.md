@@ -9,3 +9,4 @@ Homebrew tap `abrosimov/tap`.
 | Module | What it does |
 |---|---|
 | [keylayout](keylayout/README.md) | EN-Prog and RU-Prog: ABC and Russian – PC where Option (+ Shift) + a symbol key types the US symbol |
+| [yc-vpn](yc-vpn/README.md) | A WireGuard VPN on one Yandex Cloud VM that sleeps between uses and is woken by `yc-vpn up` |

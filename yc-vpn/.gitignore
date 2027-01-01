@@ -1,0 +1,7 @@
+.venv/
+dist/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+# Generated from proto/ by hatch_build.py on every build.
+gen/

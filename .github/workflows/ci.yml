@@ -81,13 +81,77 @@ jobs:
       - name: Build the release binary
         run: swift build --package-path keylayout -c release --build-system swiftbuild --arch arm64 --arch x86_64
 
+  # The tests replace yc, the secret stores and OpenBao with fakes, so the
+  # job needs no cloud account and no credentials.
+  yc-vpn:
+    name: yc-vpn
+    runs-on: ubuntu-26.04
+    # The tests take under ten seconds; the rest is installing uv, Python and
+    # the generators.
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: yc-vpn
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          # buf breaking reads master's schemas from the local history.
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          working-directory: yc-vpn
+
+      # The only network step: Python, the locked dependencies and the pinned
+      # generators. Installing the project runs its build hook, which generates
+      # gen/ from proto/, so every later step sees the generated modules.
+      - name: Install dependencies and generate code
+        run: uv sync --locked
+
+      - name: Lint schemas
+        run: uv run --locked buf lint
+
+      # Until master carries yc-vpn/buf.yaml there is nothing to compare with;
+      # from the merge that adds it on, every pull request is checked.
+      - name: Check schema compatibility with master
+        if: github.event_name == 'pull_request'
+        run: |
+          if ! git cat-file -e origin/master:yc-vpn/buf.yaml 2>/dev/null; then
+            echo "::notice::master has no yc-vpn/buf.yaml yet; no schema baseline to compare with"
+            exit 0
+          fi
+          uv run --locked buf breaking --against '../.git#ref=refs/remotes/origin/master,subdir=yc-vpn'
+
+      - name: Check formatting
+        run: uv run --locked ruff format --check
+
+      - name: Lint
+        run: uv run --locked ruff check
+
+      - name: Type check
+        run: uv run --locked pyrefly check
+
+      - name: Test
+        run: uv run --locked pytest
+
+      # uv build makes the wheel from the sdist, as Homebrew does; both must carry
+      # the git-ignored gen/.
+      - name: Build and check the wheel
+        run: |
+          uv build
+          uv run --locked python -m zipfile -l dist/*.whl \
+            | grep -E '^mechane/yc_vpn/config/v1/config_pb2\.py[[:space:]]'
+
   # The check the baseline ruleset requires once the repository has the
   # topic ci-gated. Every other job belongs in needs; a job skipped on
   # purpose does not fail it.
   required:
     name: required
     if: always()
-    needs: [actionlint, gitleaks, keylayout]
+    needs: [actionlint, gitleaks, keylayout, yc-vpn]
     runs-on: ubuntu-26.04
     steps:
       - name: All jobs passed

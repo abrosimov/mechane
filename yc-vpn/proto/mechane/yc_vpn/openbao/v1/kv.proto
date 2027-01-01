@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+// The OpenBao KV v2 bodies this tool reads and writes.
+//
+// OpenBao publishes no static schema for them: its OpenAPI document is
+// generated per server, the KV v2 read declares no response schema, and the
+// secret's own fields are free-form there. These messages cover only the
+// fields used, with the names of the HTTP API.
+package mechane.yc_vpn.openbao.v1;
+
+// The fields of the yc-vpn secret.
+message Secret {
+  optional string master_key = 1;
+}
+
+// The answer to GET <mount>/data/<path>.
+message ReadSecretResponse {
+  SecretVersion data = 1;
+}
+
+// The data object of a read, beside the version metadata this tool ignores.
+message SecretVersion {
+  Secret data = 1;
+}
+
+// The body of POST <mount>/data/<path>.
+message WriteSecretRequest {
+  Secret data = 1;
+}
+
+// The body of an error answer.
+message ErrorResponse {
+  repeated string errors = 1;
+}

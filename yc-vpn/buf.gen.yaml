@@ -1,0 +1,14 @@
+# Run only by hatch_build.py with the build environment first on PATH: its python
+# carries the protoc of grpcio-tools, pinned in the `generate` dependency group,
+# and that protoc pins both built-in generators.
+version: v2
+clean: true
+inputs:
+  - directory: proto
+plugins:
+  - protoc_builtin: python
+    protoc_path: [python, -m, grpc_tools.protoc]
+    out: gen
+  - protoc_builtin: pyi
+    protoc_path: [python, -m, grpc_tools.protoc]
+    out: gen
